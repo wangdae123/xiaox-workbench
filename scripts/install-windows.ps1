@@ -103,17 +103,23 @@ if (!(Test-Path -LiteralPath $mavenConfig)) {
     }
 }
 
-$pom = Join-Path $repo 'processors\poi\pom.xml'
 $target = Join-Path $repo 'processors\poi\target'
 $dependencies = Join-Path $target 'dependencies.txt'
 $mavenBoot = Get-ChildItem -LiteralPath (Join-Path $mavenRoot 'boot') -Filter 'plexus-classworlds-*.jar' -File
 $java = Join-Path $javaHome 'bin\java.exe'
-# Invoke Java directly so the Maven batch launcher does not reinterpret Unicode checkout paths.
-Invoke-Checked $java @('-classpath', $mavenBoot.FullName, "-Dclassworlds.conf=$mavenConfig",
-    "-Dmaven.home=$mavenRoot", "-Dmaven.multiModuleProjectDirectory=$repo",
-    "-Dmaven.repo.local=$(Join-Path $venv 'maven-repository')",
-    'org.codehaus.plexus.classworlds.launcher.Launcher', '-B', '-q', '-f', $pom, 'compile',
-    'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath', "-Dmdep.outputFile=$dependencies")
+# Keep launcher arguments ASCII. Some Windows JDK versions decode arguments
+# with the system code page while still supporting a Unicode working directory.
+$relativeMaven = ".venv/$mavenName"
+Push-Location -LiteralPath $repo
+try {
+    Invoke-Checked $java @('-classpath', "$relativeMaven/boot/$($mavenBoot.Name)",
+        "-Dclassworlds.conf=$relativeMaven/bin/m2.conf", "-Dmaven.home=$relativeMaven",
+        '-Dmaven.multiModuleProjectDirectory=.', '-Dmaven.repo.local=.venv/maven-repository',
+        'org.codehaus.plexus.classworlds.launcher.Launcher', '-B', '-q', '-f', 'processors/poi/pom.xml', 'compile',
+        'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath', '-Dmdep.outputFile=target/dependencies.txt')
+} finally {
+    Pop-Location
+}
 $classpath = (Join-Path $target 'classes') + ';' + [IO.File]::ReadAllText($dependencies).Trim()
 [IO.File]::WriteAllText((Join-Path $target 'poi-classpath.txt'), $classpath, $utf8)
 

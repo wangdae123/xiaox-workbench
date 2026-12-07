@@ -2,6 +2,7 @@ package com.firecheck.equipment;
 
 import java.io.BufferedReader;
 import java.io.InputStream;
+import java.io.InputStreamReader;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -26,7 +27,12 @@ public class EquipmentXlsWriter {
     private static final int COLUMN_COUNT = 8;
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 3) {
+        if (args.length == 1 && args[0].equals("--paths-from-stdin")) {
+            try (BufferedReader input = new BufferedReader(new InputStreamReader(System.in, StandardCharsets.UTF_8))) {
+                args = new String[] { input.readLine(), input.readLine(), input.readLine() };
+            }
+        }
+        if (args.length != 3 || args[0] == null || args[1] == null || args[2] == null) {
             throw new IllegalArgumentException("Usage: EquipmentXlsWriter <template.xls> <rows.tsv> <output.xls>");
         }
 

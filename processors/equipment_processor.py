@@ -762,12 +762,18 @@ def _run_poi_writer(template: Path, rows_tsv: Path, output_xls: Path) -> None:
     if not java_bin:
         raise RuntimeError("未找到 Java 运行环境，无法生成兼容 .xls。")
     classpath = _ensure_poi_classpath(env)
-    cmd = [
-        java_bin, "-cp", classpath,
-        "com.firecheck.equipment.EquipmentXlsWriter",
-        str(template), str(rows_tsv), str(output_xls),
-    ]
-    completed = subprocess.run(cmd, cwd=WORKSPACE, env=env, encoding="utf-8", errors="replace", capture_output=True, timeout=180)
+    paths = [str(template), str(rows_tsv), str(output_xls)]
+    stdin = None
+    if os.name == "nt":
+        # Java versions that use the Windows code page for arguments can still
+        # receive Unicode filenames through their UTF-8 standard input.
+        classpath = os.pathsep.join(os.path.relpath(path, WORKSPACE) for path in classpath.split(os.pathsep))
+        stdin = "\n".join(paths) + "\n"
+        paths = ["--paths-from-stdin"]
+    cmd = [java_bin, "-cp", classpath, "com.firecheck.equipment.EquipmentXlsWriter", *paths]
+    completed = subprocess.run(
+        cmd, cwd=WORKSPACE, env=env, input=stdin, encoding="utf-8", errors="replace", capture_output=True, timeout=180,
+    )
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise RuntimeError(f"POI 生成 xls 失败：{detail[:1000]}")
