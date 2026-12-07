@@ -1,0 +1,472 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import vm from 'node:vm';
+import { createDrawingVision } from '../panel/drawing-vision.js';
+import { isEmptyBatch } from '../panel/jobs.js';
+
+const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4nGP4z8BQDwAEgAF/QualzQAAAABJRU5ErkJggg==';
+
+function mockCtx(tokenFn) {
+  return {
+    get(name) {
+      if (name === 'deepseekAccount') return { resolveToken: tokenFn };
+      return null;
+    },
+  };
+}
+
+function okResponse(jsonObj) {
+  return {
+    ok: true,
+    status: 200,
+    async json() {
+      return { content: [{ type: 'text', text: JSON.stringify(jsonObj) }] };
+    },
+  };
+}
+
+function statusResponse(status) {
+  return {
+    ok: false,
+    status,
+    body: { async cancel() {} },
+  };
+}
+
+test('drawing-vision retries transient failure without tripping breaker on single outage', async () => {
+  let calls = 0;
+  const vision = createDrawingVision(
+    mockCtx(async () => 'tok-1'),
+    async () => {
+      calls += 1;
+      if (calls <= 2) return statusResponse(503); // first request fails initial + 1 retry
+      return okResponse({ title: { value: '首层平面图', evidence: '首层平面图' } });
+    },
+    { retryDelayMs: 1, maxConsecutiveFailures: 3 },
+  );
+
+  const first = await vision({ fields: ['title'], images: [png] });
+  assert.deepEqual(first, { fields: {}, failed: true, reason: 'HTTP 503' });
+  assert.equal(first.unavailable, undefined);
+
+  const second = await vision({ fields: ['title'], images: [png] });
+  assert.equal(second.fields.title.value, '首层平面图');
+});
+
+test('drawing-vision trips breaker after maxConsecutiveFailures with reason', async () => {
+  const vision = createDrawingVision(
+    mockCtx(async () => 'tok-1'),
+    async () => statusResponse(429),
+    { retryDelayMs: 1, maxConsecutiveFailures: 2 },
+  );
+
+  const r1 = await vision({ fields: ['title'], images: [png] });
+  assert.deepEqual(r1, { fields: {}, failed: true, reason: 'HTTP 429' });
+
+  const r2 = await vision({ fields: ['title'], images: [png] });
+  assert.equal(r2.unavailable, true);
+  assert.match(r2.reason, /429/);
+
+  const r3 = await vision({ fields: ['title'], images: [png] });
+  assert.equal(r3.unavailable, true);
+});
+
+test('drawing-vision refreshes auth token on 401 before failing', async () => {
+  let tokenCount = 0;
+  const vision = createDrawingVision(
+    mockCtx(async () => {
+      tokenCount += 1;
+      return `tok-${tokenCount}`;
+    }),
+    async (_url, init) => {
+      if (init.headers['x-dsh-auth-token'] === 'tok-1') return statusResponse(401);
+      return okResponse({ code: { value: 'JS-01', evidence: 'JS-01' } });
+    },
+    { retryDelayMs: 1 },
+  );
+
+  const res = await vision({ fields: ['code'], images: [png] });
+  assert.equal(tokenCount, 2);
+  assert.equal(res.fields.code.value, 'JS-01');
+});
+
+test('drawing-vision retries and reports failure when response body times out after 200 OK', async () => {
+  let calls = 0;
+  const vision = createDrawingVision(
+    mockCtx(async () => 'tok-1'),
+    async () => {
+      calls += 1;
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          const err = Error('The operation timed out');
+          err.name = 'TimeoutError';
+          throw err;
+        },
+      };
+    },
+    { retryDelayMs: 1, maxConsecutiveFailures: 2 },
+  );
+
+  const first = await vision({ fields: ['title'], images: [png] });
+  assert.equal(calls, 2); // initial + 1 retry
+  assert.deepEqual(first, { fields: {}, failed: true, reason: '响应读取超时' });
+
+  const second = await vision({ fields: ['title'], images: [png] });
+  assert.equal(calls, 4);
+  assert.equal(second.unavailable, true);
+  assert.match(second.reason, /响应读取超时/);
+});
+
+test('drawing-vision treats HTTP 200 with malformed non-array content as single failure without throwing', async () => {
+  let calls = 0;
+  const vision = createDrawingVision(
+    mockCtx(async () => 'tok-1'),
+    async () => {
+      calls += 1;
+      if (calls === 1) {
+        return { ok: true, status: 200, async json() { return { content: { unexpected: true } }; } };
+      }
+      return okResponse({ title: { value: '首层平面图', evidence: '首层平面图' } });
+    },
+    { retryDelayMs: 1, maxConsecutiveFailures: 3 },
+  );
+
+  const first = await vision({ fields: ['title'], images: [png] });
+  assert.deepEqual(first, { fields: {}, failed: true, reason: '响应结构异常' });
+  assert.equal(first.unavailable, undefined);
+
+  const second = await vision({ fields: ['title'], images: [png] });
+  assert.equal(second.fields.title.value, '首层平面图');
+});
+
+test('drawing-vision falls back to API key instead of resending same stale DSH token', async () => {
+  const sentHeaders = [];
+  const ctx = {
+    get(name) {
+      if (name === 'deepseekAccount') return { resolveToken: async () => 'stale-token' };
+      if (name === 'credentials') return { resolve: async () => ({ value: 'sk-valid-key' }) };
+      return null;
+    },
+  };
+  const vision = createDrawingVision(
+    ctx,
+    async (_url, init) => {
+      sentHeaders.push({
+        dsh: init.headers['x-dsh-auth-token'] ?? null,
+        key: init.headers['x-api-key'] ?? null,
+      });
+      if (init.headers['x-dsh-auth-token']) return statusResponse(401);
+      return okResponse({ title: { value: '一层平面图', evidence: '一层平面图' } });
+    },
+    { retryDelayMs: 1 },
+  );
+
+  const res = await vision({ fields: ['title'], images: [png] });
+  assert.equal(res.fields.title.value, '一层平面图');
+  assert.deepEqual(sentHeaders, [
+    { dsh: 'stale-token', key: null },
+    { dsh: null, key: 'sk-valid-key' },
+  ]);
+});
+
+async function loadClientAndInvoke({ scriptUrl, fetchImpl, remote }) {
+  const source = await readFile(new URL('../panel/client.js', import.meta.url), 'utf8');
+  let moduleDef;
+  const store = new Map();
+  let capturedInvoke;
+  const sandbox = {
+    URL,
+    Promise,
+    Set,
+    Map,
+    Error,
+    JSON,
+    Intl,
+    Date,
+    Object,
+    Array,
+    Math,
+    AbortController,
+    AbortSignal,
+    setTimeout,
+    clearTimeout,
+    setInterval,
+    clearInterval,
+    fetch: fetchImpl,
+    document: { currentScript: { src: scriptUrl }, scripts: [{ src: scriptUrl }] },
+    localStorage: {
+      getItem: key => store.get(key) ?? null,
+      setItem: (key, val) => store.set(key, String(val)),
+    },
+    window: {
+      __ModuleLoader__: {
+        load(def) { moduleDef = def; },
+      },
+    },
+  };
+  vm.runInNewContext(source, sandbox);
+  const plugin = moduleDef.factory(() => ({
+    Fragment: Symbol('Fragment'),
+    createElement: (type, props) => ({ type, props }),
+    useEffect() {},
+    useLayoutEffect() {},
+    useRef: () => ({ current: null }),
+    useState: init => [typeof init === 'function' ? init() : init, () => {}],
+    useSyncExternalStore: () => true,
+  }));
+  const ctx = {
+    layout: {
+      panelInfo: {
+        getSnapshot: () => ({ activePanelId: null }),
+        subscribe: () => () => {},
+      },
+      selectPanel() {},
+    },
+    effect() {},
+    locale: { register() {}, bind: () => k => k },
+    slots: {
+      inject(_name, fn) { fn(); },
+      register(meta, render) {
+        if (meta.name === 'shell.overlay') {
+          const el = render();
+          capturedInvoke = el.props.invoke;
+        }
+      },
+    },
+    remote,
+  };
+  plugin.apply(ctx);
+  return { invoke: capturedInvoke, store };
+}
+
+test('client discovers moved workspace via HTTP runtime.json with zero sessions', async () => {
+  const movedPath = '/Users/moved/work/firecheck';
+  const { invoke, store } = await loadClientAndInvoke({
+    scriptUrl: 'http://127.0.0.1:4321/plugins/firecheck/client.js',
+    fetchImpl: async url => {
+      assert.equal(url, 'http://127.0.0.1:4321/plugins/firecheck/runtime.json');
+      return { ok: true, async json() { return { workspace: movedPath }; } };
+    },
+    remote: {
+      workspace: {
+        async create({ path }) {
+          if (path !== movedPath) return { ok: false, error: { message: 'ENOENT' } };
+          return { ok: true, value: { workspace: { workspaceId: 'ws-new', sessionIds: ['s-new'] } } };
+        },
+        follow(signal) {
+          AbortSignal.any([signal]);
+          return (async function* () {
+            yield { type: 'baseline', value: { items: [] } };
+          })();
+        },
+      },
+      session: {
+        async create() { return { ok: true, value: { sessionId: 's-new' } }; },
+      },
+      commands: {
+        async execute(sessionId, cmd) {
+          assert.equal(sessionId, 's-new');
+          assert.match(cmd, /"action":"list"/);
+          return { ok: true, value: { result: { kind: 'success', text: '[]' } } };
+        },
+      },
+    },
+  });
+
+  const list = await invoke({ action: 'list' });
+  assert.deepEqual(list, []);
+  assert.equal(store.get('firecheck-workspace-path'), movedPath);
+});
+
+test('client discovers moved workspace via DSH combo URL and AbortSignal workspace.follow (Promise<AsyncIterable>)', async () => {
+  const movedPath = '/Users/moved/other/firecheck';
+  const fetchedUrls = [];
+  let capturedSignal;
+  const { invoke, store } = await loadClientAndInvoke({
+    scriptUrl: 'http://127.0.0.1:4321/plugins/??@local/firecheck-workbench/client.js,@deepseek-ai/other/client.js',
+    fetchImpl: async url => {
+      fetchedUrls.push(url);
+      return { ok: false, status: 404 };
+    },
+    remote: {
+      workspace: {
+        async create({ path }) {
+          if (path !== movedPath) return { ok: false, error: { message: 'ENOENT' } };
+          return { ok: true, value: { workspace: { workspaceId: 'ws-moved', sessionIds: ['s-moved'] } } };
+        },
+        async follow(signal) {
+          // Real DSH gateway passes first argument into AbortSignal.any(...)
+          AbortSignal.any([signal]);
+          capturedSignal = signal;
+          return (async function* () {
+            yield {
+              type: 'baseline',
+              value: { items: [{ workspaceId: 'ws-default', path: '/Users/moved/default', sessionIds: ['s-default'] }] },
+            };
+          })();
+        },
+      },
+      session: {
+        async create() { return { ok: true, value: { sessionId: 's-moved' } }; },
+      },
+      commands: {
+        async execute(sessionId, cmd) {
+          if (cmd.includes('"action":"workspace"')) {
+            assert.equal(sessionId, 's-default');
+            return { ok: true, value: { result: { kind: 'success', text: JSON.stringify({ workspace: movedPath }) } } };
+          }
+          assert.equal(sessionId, 's-moved');
+          return { ok: true, value: { result: { kind: 'success', text: '[]' } } };
+        },
+      },
+    },
+  });
+
+  const list = await invoke({ action: 'list' });
+  assert.deepEqual(list, []);
+  assert.deepEqual(fetchedUrls, ['http://127.0.0.1:4321/plugins/@local/firecheck-workbench/runtime.json']);
+  assert.equal(capturedSignal.aborted, true);
+  assert.equal(store.get('firecheck-workspace-path'), movedPath);
+});
+
+test('client discovers moved workspace via combo-URL plugin-scoped runtime.json when baseline is empty', async () => {
+  const movedPath = '/Users/moved/fresh/firecheck';
+  const { invoke, store } = await loadClientAndInvoke({
+    scriptUrl: 'http://127.0.0.1:4321/plugins/??@local/firecheck-workbench/client.js,@deepseek-ai/other/client.js',
+    fetchImpl: async url => {
+      assert.equal(url, 'http://127.0.0.1:4321/plugins/@local/firecheck-workbench/runtime.json');
+      return { ok: true, async json() { return { workspace: movedPath }; } };
+    },
+    remote: {
+      workspace: {
+        async create({ path }) {
+          if (path !== movedPath) return { ok: false, error: { message: 'ENOENT' } };
+          return { ok: true, value: { workspace: { workspaceId: 'ws-fresh', sessionIds: ['s-fresh'] } } };
+        },
+        async *follow(signal) {
+          AbortSignal.any([signal]);
+          yield { type: 'baseline', value: { items: [] } };
+        },
+      },
+      session: {
+        async create() { return { ok: true, value: { sessionId: 's-fresh' } }; },
+      },
+      commands: {
+        async execute(sessionId, cmd) {
+          assert.equal(sessionId, 's-fresh');
+          assert.match(cmd, /"action":"list"/);
+          return { ok: true, value: { result: { kind: 'success', text: '[]' } } };
+        },
+      },
+    },
+  });
+
+  const list = await invoke({ action: 'list' });
+  assert.deepEqual(list, []);
+  assert.equal(store.get('firecheck-workspace-path'), movedPath);
+});
+
+test('client flags workspaceMissing and recovers via setWorkspace on completely empty DSH profile', async () => {
+  const movedPath = '/Users/moved/manual/firecheck';
+  const { invoke, store } = await loadClientAndInvoke({
+    scriptUrl: 'http://127.0.0.1:4321/plugins/??@local/firecheck-workbench/client.js',
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+    remote: {
+      workspace: {
+        async create({ path }) {
+          if (path !== movedPath) return { ok: false, error: { message: 'ENOENT' } };
+          return { ok: true, value: { workspace: { workspaceId: 'ws-manual', sessionIds: ['s-manual'] } } };
+        },
+        async *follow(signal) {
+          AbortSignal.any([signal]);
+          yield { type: 'baseline', value: { items: [] } };
+        },
+      },
+      session: {
+        async create() { return { ok: true, value: { sessionId: 's-manual' } }; },
+      },
+      commands: {
+        async execute(sessionId) {
+          assert.equal(sessionId, 's-manual');
+          return { ok: true, value: { result: { kind: 'success', text: '[]' } } };
+        },
+      },
+    },
+  });
+
+  await assert.rejects(
+    () => invoke({ action: 'list' }),
+    error => error.workspaceMissing === true,
+  );
+  invoke.setWorkspace(movedPath);
+  const list = await invoke({ action: 'list' });
+  assert.deepEqual(list, []);
+  assert.equal(store.get('firecheck-workspace-path'), movedPath);
+});
+
+test('client discovers moved workspace via AbortSignal workspace.follow AsyncGenerator baseline items', async () => {
+  const movedPath = '/Users/moved/async/firecheck';
+  let capturedSignal;
+  const { invoke, store } = await loadClientAndInvoke({
+    scriptUrl: 'http://127.0.0.1:4321/plugins/??@local/firecheck-workbench/client.js',
+    fetchImpl: async () => ({ ok: false, status: 404 }),
+    remote: {
+      workspace: {
+        async create({ path }) {
+          if (path !== movedPath) return { ok: false, error: { message: 'ENOENT' } };
+          return { ok: true, value: { workspace: { workspaceId: 'ws-moved', sessionIds: ['s-moved'] } } };
+        },
+        async *follow(signal) {
+          AbortSignal.any([signal]);
+          capturedSignal = signal;
+          yield { type: 'ready' };
+          yield { type: 'baseline', value: { items: [{ workspaceId: 'ws-default', sessionIds: [] }] } };
+        },
+      },
+      session: {
+        async create({ workspaceId }) {
+          return { ok: true, value: { sessionId: workspaceId === 'ws-default' ? 's-probe' : 's-moved' } };
+        },
+      },
+      commands: {
+        async execute(sessionId, cmd) {
+          if (cmd.includes('"action":"workspace"')) {
+            assert.equal(sessionId, 's-probe');
+            return { ok: true, value: { result: { kind: 'success', text: JSON.stringify({ workspace: movedPath }) } } };
+          }
+          assert.equal(sessionId, 's-moved');
+          return { ok: true, value: { result: { kind: 'success', text: '[]' } } };
+        },
+      },
+    },
+  });
+
+  const list = await invoke({ action: 'list' });
+  assert.deepEqual(list, []);
+  assert.equal(capturedSignal.aborted, true);
+  assert.equal(store.get('firecheck-workspace-path'), movedPath);
+});
+
+test('isEmptyBatch ignores leftover processing temps and job.writing but keeps real files', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'xiaox-batch-'));
+  try {
+    await mkdir(join(dir, '03_drawings/processing/b1/extracted'), { recursive: true });
+    await mkdir(join(dir, '03_drawings/state'), { recursive: true });
+    await writeFile(join(dir, 'job.json'), '{}');
+    await writeFile(join(dir, 'job.writing'), '{}');
+    await writeFile(join(dir, '03_drawings/processing/b1/extracted/stale.pdf'), 'tmp');
+    await writeFile(join(dir, '03_drawings/state/retained_drawings.json'), '{}');
+    assert.equal(await isEmptyBatch(dir, 'drawings'), true);
+
+    await mkdir(join(dir, '03_drawings/output'), { recursive: true });
+    await writeFile(join(dir, '03_drawings/output/result.zip'), 'zip');
+    assert.equal(await isEmptyBatch(dir, 'drawings'), false);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

@@ -1,0 +1,15 @@
+.DS_Store
+__pycache__/
+.pytest_cache/
+.venv/
+.env
+.env.*
+/02_equipment_lists/*
+!/02_equipment_lists/templates/
+/02_equipment_lists/templates/*
+!/02_equipment_lists/templates/设备清单模版.xls
+/03_drawings/
+/processors/poi/target/
+/processors/titleblock_reader
+/panel/runtime.json
+/panel/runtime.json.*.tmp

@@ -1,0 +1,74 @@
+import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
+import { createDrawingVision } from './drawing-vision.js';
+import {
+  createJob, downloadArtifact, exportJob, getJob, getPhase, jobSources, listHistoricalFiles, listJobs,
+  openArtifact, openSource, retryDrawingJob, stopJobs, trashEmptyBatch, trashHistoricalFiles, workbenchOverview, workspace,
+} from './jobs.js';
+
+export const inject = ['commands'];
+
+const runtimeDescriptor = fileURLToPath(new URL('./runtime.json', import.meta.url));
+
+async function syncRuntimeDescriptor() {
+  const expected = JSON.stringify({ workspace });
+  try {
+    const existing = await readFile(runtimeDescriptor, 'utf8').catch(() => '');
+    if (existing === expected) return;
+    const temp = `${runtimeDescriptor}.${process.pid}.tmp`;
+    await writeFile(temp, expected, { mode: 0o600 });
+    await rename(temp, runtimeDescriptor);
+  } catch {
+    // Non-fatal if plugin directory is read-only.
+  }
+}
+
+export function apply(ctx) {
+  syncRuntimeDescriptor();
+  ctx.effect(() => {
+    const unregister = ctx.commands.register({
+      name: 'firecheck',
+      description: '小X批次操作及结果查询',
+      input: { hint: '{"action":"list"}' },
+      recordInput: false,
+      async handler({ agent, rawInput }) {
+        try {
+          if (rawInput.length > 500_000) throw Error('请求过长。');
+          const args = rawInput.trim() ? JSON.parse(rawInput) : { action: 'list' };
+          if (args.action === 'workspace') {
+            return { kind: 'success', text: JSON.stringify({ workspace }) };
+          }
+          const cwd = agent.session.header.cwd;
+          if (!cwd || await realpath(cwd) !== await realpath(workspace)) {
+            throw Error('小X 操作需要从 firecheck 工作区发起。');
+          }
+          let payload;
+          switch (args.action) {
+            case 'list': payload = await listJobs(); break;
+            case 'overview': payload = await workbenchOverview(args.tracked); break;
+            case 'files': payload = await listHistoricalFiles(); break;
+            case 'trash-files': payload = await trashHistoricalFiles(args); break;
+            case 'trash-empty-batch': payload = await trashEmptyBatch(args); break;
+            case 'get': payload = await getJob(args.kind, args.id); break;
+            case 'phase': payload = await getPhase(args.kind, args.id); break;
+            case 'sources': payload = await jobSources(args.kind, args.id); break;
+            case 'start': payload = await createJob(args, { allowExternal: true, readVision: createDrawingVision(ctx) }); break;
+            case 'retry-drawings': payload = await retryDrawingJob(args.id, createDrawingVision(ctx)); break;
+            case 'export': payload = await exportJob(args); break;
+            case 'reveal': await openArtifact(args); payload = { opened: true }; break;
+            case 'download': payload = await downloadArtifact(args); break;
+            case 'source': await openSource(args.id, args.index); payload = { opened: true }; break;
+            default: throw Error('未知的小X操作。');
+          }
+          return { kind: 'success', text: JSON.stringify(payload) };
+        } catch (error) {
+          return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+        }
+      },
+    });
+    return () => {
+      unregister();
+      stopJobs();
+    };
+  }, '小X');
+}
