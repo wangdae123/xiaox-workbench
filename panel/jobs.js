@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { constants } from 'node:fs';
+import { constants, existsSync } from 'node:fs';
 import { access, copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -17,7 +17,9 @@ const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const running = new Map();
 const trashing = new Set();
 const activeStatuses = new Set(['copying', 'running', 'exporting']);
-const runtime = join(homedir(), '.local/share/agent-runtimes/python-office/bin/python');
+const localRuntime = join(workspace, '.venv', 'bin', 'python');
+const runtime = existsSync(localRuntime) ? localRuntime : join(homedir(), '.local/share/agent-runtimes/python-office/bin/python');
+const runtimePath = `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH ?? ''}`;
 const workbench = join(workspace, 'processors/workbench.py');
 const exec = promisify(execFile);
 
@@ -91,7 +93,7 @@ function startWorker(dir, operation, options, readVision) {
       cwd: workspace,
       env: {
         ...process.env,
-        PATH: `/opt/homebrew/bin:/usr/bin:/bin:${process.env.PATH ?? ''}`,
+        PATH: runtimePath,
         FIRECHECK_VISION_PIPE: readVision ? '1' : '',
       },
       stdio: ['pipe', readVision ? 'pipe' : 'ignore', 'pipe'],
@@ -151,7 +153,7 @@ export async function createJob({ kind, project, files }, { allowExternal = fals
   if (!Object.hasOwn(groups, kind)) throw Error('请选择业务类型。');
   const title = typeof project === 'string' ? project.trim() : '';
   if (!title || title.length > 100 || /^\.+$/u.test(title) || /[\x00-\x1f/\\]/u.test(title)) throw Error('请填写有效的项目名，长度不超过 100 字。');
-  await access(runtime, constants.X_OK).catch(() => { throw Error(`找不到共享 Python 环境：${runtime}`); });
+  await access(runtime, constants.X_OK).catch(() => { throw Error('找不到小X的 Python 环境，请先运行 scripts/install-macos.sh。'); });
   const group = groups[kind];
   const inputs = await fileInputs(files, group, allowExternal);
   const id = randomUUID();
@@ -486,7 +488,7 @@ export async function openSource(id, index) {
   const dir = batchDir('drawings', id);
   const proc = spawn(runtime, ['-B', workbench, dir, 'source'], {
     cwd: workspace,
-    env: { ...process.env, PATH: `/opt/homebrew/bin:/usr/bin:/bin:${process.env.PATH ?? ''}` },
+    env: { ...process.env, PATH: runtimePath },
     stdio: ['pipe', 'pipe', 'pipe'],
     timeout: 90_000,
   });

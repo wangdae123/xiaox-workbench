@@ -697,14 +697,18 @@ def _escape_tsv(value: str) -> str:
 
 def _poi_java_env() -> tuple[dict[str, str], str]:
     env = dict(os.environ)
-    if "JAVA_HOME" not in env and Path("/opt/homebrew/opt/openjdk").is_dir():
-        env["JAVA_HOME"] = "/opt/homebrew/opt/openjdk"
+    if "JAVA_HOME" not in env:
+        for brew_prefix in ("/opt/homebrew", "/usr/local"):
+            java_home = Path(brew_prefix) / "opt/openjdk/libexec/openjdk.jdk/Contents/Home"
+            if (java_home / "bin/java").is_file():
+                env["JAVA_HOME"] = str(java_home)
+                break
     java_candidate = Path(env["JAVA_HOME"]) / "bin" / "java" if env.get("JAVA_HOME") else None
     java_bin = str(java_candidate) if java_candidate and java_candidate.is_file() else (shutil.which("java") or "")
     return env, java_bin
 
 
-def _ensure_poi_classpath(env: dict[str, str]) -> str:
+def _ensure_poi_classpath(env: dict[str, str], *, offline: bool = True) -> str:
     target_dir = TOOL_ROOT / "target"
     class_file = target_dir / "classes" / "com" / "firecheck" / "equipment" / "EquipmentXlsWriter.class"
     source_file = TOOL_ROOT / "src" / "main" / "java" / "com" / "firecheck" / "equipment" / "EquipmentXlsWriter.java"
@@ -723,7 +727,7 @@ def _ensure_poi_classpath(env: dict[str, str]) -> str:
     if not maven:
         raise RuntimeError("未找到共享 Maven，无法生成兼容 .xls。")
     cmd = [
-        maven, "-o", "-q", "-f", str(TOOL_ROOT / "pom.xml"),
+        maven, *(["-o"] if offline else []), "-q", "-f", str(TOOL_ROOT / "pom.xml"),
         "compile", "exec:exec",
         "-Dexec.executable=/bin/echo",
         "-Dexec.args=%classpath",
