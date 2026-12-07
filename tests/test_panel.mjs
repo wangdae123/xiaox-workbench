@@ -174,7 +174,7 @@ test('drawing-vision falls back to API key instead of resending same stale DSH t
   ]);
 });
 
-async function loadClientAndInvoke({ scriptUrl, fetchImpl, remote }) {
+async function loadClientAndInvoke({ scriptUrl, hasCurrentScript = true, fetchImpl, remote }) {
   const source = await readFile(new URL('../panel/client.js', import.meta.url), 'utf8');
   let moduleDef;
   const store = new Map();
@@ -198,7 +198,7 @@ async function loadClientAndInvoke({ scriptUrl, fetchImpl, remote }) {
     setInterval,
     clearInterval,
     fetch: fetchImpl,
-    document: { currentScript: { src: scriptUrl }, scripts: [{ src: scriptUrl }] },
+    document: { currentScript: hasCurrentScript ? { src: scriptUrl } : null, scripts: [{ src: scriptUrl }] },
     localStorage: {
       getItem: key => store.get(key) ?? null,
       setItem: (key, val) => store.set(key, String(val)),
@@ -234,6 +234,7 @@ async function loadClientAndInvoke({ scriptUrl, fetchImpl, remote }) {
       register(meta, render) {
         if (meta.name === 'shell.overlay') {
           const el = render();
+          el.type(el.props);
           capturedInvoke = el.props.invoke;
         }
       },
@@ -243,6 +244,17 @@ async function loadClientAndInvoke({ scriptUrl, fetchImpl, remote }) {
   plugin.apply(ctx);
   return { invoke: capturedInvoke, store };
 }
+
+test('client opens with empty preferences from the new install directory', async () => {
+  const path = '/Users/test/Documents/deepseek-harness/xiaox-workbench';
+  const { invoke } = await loadClientAndInvoke({
+    scriptUrl: `file://${path}/panel/client.js`,
+    hasCurrentScript: false,
+    remote: {},
+  });
+
+  assert.equal(invoke.getWorkspace(), path);
+});
 
 test('client discovers moved workspace via HTTP runtime.json with zero sessions', async () => {
   const movedPath = '/Users/moved/work/firecheck';

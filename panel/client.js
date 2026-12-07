@@ -10,7 +10,7 @@ window.__ModuleLoader__.load({
         if (typeof document !== 'undefined') {
           if (document.currentScript?.src) return document.currentScript.src;
           const scripts = Array.from(document.scripts ?? []).map(script => script.src).filter(Boolean);
-          const match = scripts.find(src => /firecheck-workbench|\/firecheck\/panel\/client\.js/u.test(src));
+          const match = scripts.find(src => /firecheck-workbench|\/(?:firecheck|xiaox-workbench)\/panel\/client\.js/u.test(src));
           if (match) return match;
         }
       } catch {}
@@ -646,7 +646,7 @@ window.__ModuleLoader__.load({
       invoke.getWorkspace = () => workspace;
       invoke.setWorkspace = nextPath => {
         const cleaned = typeof nextPath === 'string' ? nextPath.trim().replace(/\/+$/u, '') : '';
-        if (!cleaned) throw Error('请输入有效的 firecheck 目录路径。');
+        if (!cleaned) throw Error('请输入有效的小X工作区路径。');
         workspace = cleaned;
         localStorage.setItem(workspaceCacheKey, workspace);
         sessionRequest = undefined;
@@ -1182,9 +1182,9 @@ window.__ModuleLoader__.load({
             error ? h('p', { className: 'fc-error', role: 'alert' }, error) : null,
             workspaceMissing ? h('section', { className: 'fc-card fc-current', 'aria-label': '定位小X工作区' },
               h('h2', null, '未找到小X工作区目录'),
-              h('p', { className: 'fc-subtle' }, '若已移动 firecheck 文件夹且当前 DSH 尚未注册工作区，请输入新路径或选取该目录内的任意文件（如 README.md）。'),
-              h('label', { className: 'fc-input' }, 'firecheck 目录路径',
-                h('input', { type: 'text', value: workspaceDraft, disabled: busy, placeholder: '/path/to/firecheck',
+              h('p', { className: 'fc-subtle' }, '请输入小X安装目录的路径，或选取该目录内的文件（如 README.md）。'),
+              h('label', { className: 'fc-input' }, '工作区路径',
+                h('input', { type: 'text', value: workspaceDraft, disabled: busy, placeholder: '/path/to/xiaox-workbench',
                   onChange: event => setWorkspaceDraft(event.target.value) })),
               h('input', { type: 'file', hidden: true, disabled: busy, ref: workspaceFileInput,
                 onChange: event => { pickWorkspaceFile(event.target.files); event.target.value = ''; } }),
