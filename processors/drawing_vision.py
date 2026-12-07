@@ -9,6 +9,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from pdf_reader import reader_command
+
 
 class VisionPipe:
     _ALL_MODES = (
@@ -25,9 +27,9 @@ class VisionPipe:
         self.last_failure_reason = ""
         self.last_call_failed = False
 
-    def _render_crops(self, reader: Path, path: Path, temporary: Path) -> dict[str, Path]:
+    def _render_crops(self, path: Path, temporary: Path) -> dict[str, Path]:
         outputs = {mode: temporary / f"{mode}.png" for mode in self._ALL_MODES}
-        batch_args = [str(reader), "vision-batch", str(path)]
+        batch_args = [*reader_command(), "vision-batch", str(path)]
         for mode, out in outputs.items():
             batch_args.extend((mode, str(out)))
         try:
@@ -44,12 +46,11 @@ class VisionPipe:
         self.last_call_failed = False
         if self.shared_unavailable:
             return {}
-        reader = Path(__file__).with_name("titleblock_reader")
         fields = list(fields)
         found = {}
         had_failure = False
         with tempfile.TemporaryDirectory(prefix="xiaox-titleblock-") as temporary:
-            crops = self._render_crops(reader, path, Path(temporary))
+            crops = self._render_crops(path, Path(temporary))
             if not crops:
                 return {}
             # Standard bottom-right titleblock + close-up first. On landscape drawings,

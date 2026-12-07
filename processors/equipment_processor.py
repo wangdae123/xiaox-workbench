@@ -311,6 +311,7 @@ def _read_word_tables(path: Path) -> list[tuple[str, list[list[str]]]]:
 
     candidates = (
         shutil.which("soffice"),
+        Path(os.environ["ProgramFiles"]) / "LibreOffice/program/soffice.com" if os.name == "nt" else None,
         "/Applications/LibreOffice.app/Contents/MacOS/soffice",
         Path.home() / ".cache/codex-runtimes/codex-primary-runtime/dependencies/bin/override/soffice",
     )
@@ -697,13 +698,20 @@ def _escape_tsv(value: str) -> str:
 
 def _poi_java_env() -> tuple[dict[str, str], str]:
     env = dict(os.environ)
-    if "JAVA_HOME" not in env:
+    if os.name == "nt":
+        installed_java = WORKSPACE / ".venv" / "java-home.txt"
+        if installed_java.is_file():
+            java_bin = Path(installed_java.read_text(encoding="utf-8").strip()) / "bin" / "java.exe"
+            if java_bin.is_file():
+                return env, str(java_bin)
+    elif "JAVA_HOME" not in env:
         for brew_prefix in ("/opt/homebrew", "/usr/local"):
             java_home = Path(brew_prefix) / "opt/openjdk/libexec/openjdk.jdk/Contents/Home"
             if (java_home / "bin/java").is_file():
                 env["JAVA_HOME"] = str(java_home)
                 break
-    java_candidate = Path(env["JAVA_HOME"]) / "bin" / "java" if env.get("JAVA_HOME") else None
+    java_name = "java.exe" if os.name == "nt" else "java"
+    java_candidate = Path(env["JAVA_HOME"]) / "bin" / java_name if env.get("JAVA_HOME") else None
     java_bin = str(java_candidate) if java_candidate and java_candidate.is_file() else (shutil.which("java") or "")
     return env, java_bin
 
@@ -723,6 +731,8 @@ def _ensure_poi_classpath(env: dict[str, str], *, offline: bool = True) -> str:
         if entries and all(Path(part).exists() for part in entries):
             return cached
 
+    if os.name == "nt":
+        raise RuntimeError("小X 的 XLS 导出依赖未准备好，请重新运行 scripts/install-windows.ps1。")
     maven = shutil.which("mvn")
     if not maven:
         raise RuntimeError("未找到共享 Maven，无法生成兼容 .xls。")
@@ -732,7 +742,7 @@ def _ensure_poi_classpath(env: dict[str, str], *, offline: bool = True) -> str:
         "-Dexec.executable=/bin/echo",
         "-Dexec.args=%classpath",
     ]
-    completed = subprocess.run(cmd, cwd=WORKSPACE, env=env, text=True, capture_output=True, timeout=180)
+    completed = subprocess.run(cmd, cwd=WORKSPACE, env=env, encoding="utf-8", errors="replace", capture_output=True, timeout=180)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise RuntimeError(f"POI 编译或解析依赖失败：{detail[:1000]}")
@@ -757,7 +767,7 @@ def _run_poi_writer(template: Path, rows_tsv: Path, output_xls: Path) -> None:
         "com.firecheck.equipment.EquipmentXlsWriter",
         str(template), str(rows_tsv), str(output_xls),
     ]
-    completed = subprocess.run(cmd, cwd=WORKSPACE, env=env, text=True, capture_output=True, timeout=180)
+    completed = subprocess.run(cmd, cwd=WORKSPACE, env=env, encoding="utf-8", errors="replace", capture_output=True, timeout=180)
     if completed.returncode != 0:
         detail = (completed.stderr or completed.stdout or "").strip()
         raise RuntimeError(f"POI 生成 xls 失败：{detail[:1000]}")

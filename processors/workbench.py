@@ -66,7 +66,7 @@ def drawing_outputs(job: Path, state: dict, *, read_vision=None, cache_path: Pat
             "failedRequests": vision.failed_requests if vision else 0,
             "failureReason": vision.last_failure_reason if vision else "",
         },
-        "artifacts": [str(path.relative_to(job)) for path in outputs],
+        "artifacts": [path.relative_to(job).as_posix() for path in outputs],
         "reviewRows": preview_csv(result.manifest_csv),
         "counts": {"source": result.input_count, "organized": result.organized_count,
                    "excluded": result.removed_count, "failed": result.failed_count},
@@ -91,7 +91,7 @@ def equipment_export(job: Path, state: dict, selections: dict[str, str]) -> dict
     preview = EquipmentPreview(**json.loads((job / "equipment-preview.json").read_text(encoding="utf-8")))
     files = export_equipment_lists(preview, job, state["project"], {int(key): value for key, value in selections.items()})
     rows = [[selections.get(str(index), row[0]), *row[1:]] for index, row in enumerate(preview.rows[:PREVIEW_ROWS], 1)]
-    return {"status": "completed", "rows": rows, "artifacts": [str(path.relative_to(job)) for path in files]}
+    return {"status": "completed", "rows": rows, "artifacts": [path.relative_to(job).as_posix() for path in files]}
 
 
 def _norm_archive_member(name: str) -> str:
@@ -112,7 +112,7 @@ def source_preview(job: Path, index: int) -> Path:
     row = rows[index]
     package = row.get("原始压缩包", "")
     name = row.get("原始文件名", "")
-    member = row.get("原始路径", "")
+    member = _norm_archive_member(row.get("原始路径", ""))
     if not package or Path(package).name != package or not name or Path(name).name != name:
         raise ValueError("无法定位原图。")
     inbox = job / "03_drawings" / "inbox"
@@ -138,7 +138,7 @@ def source_preview(job: Path, index: int) -> Path:
         if source.suffix.lower() == ".zip":
             with zipfile.ZipFile(source) as archive:
                 for item in archive.infolist():
-                    if not item.is_dir() and _zip_member_name(item) == member:
+                    if not item.is_dir() and _norm_archive_member(_zip_member_name(item)) == member:
                         if item.file_size > processor.MAX_EXPANDED_BYTES:
                             raise RuntimeError("递归解压后的数据量超过100GB安全上限")
                         copied = 0

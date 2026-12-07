@@ -1,19 +1,23 @@
 # 小X
 
-## 在 Mac 上用 DSH 聊天安装
+## 用 DSH 聊天安装
 
-打开 DeepSeek Harness 桌面版，在「创造模式」的聊天里发送这一句。
+在 Mac 或 Windows 10/11（x64）上打开 DeepSeek Harness 桌面版，在「创造模式」的聊天里发送这一句。
 
 > 帮我安装小X https://github.com/wangdae123/xiaox-workbench
 
-安装好后从 DSH 左栏打开「小X」。第一次安装系统依赖时，按 macOS 的提示确认即可。
+安装好后从 DSH 左栏打开「小X」。首次安装系统依赖时，按提示确认即可。
 
 ### DSH 安装步骤
 
 收到安装请求后，直接在当前 Mac 上执行以下步骤。
 
-1. 从用户给的 GitHub 地址通过 HTTPS 克隆到 `~/Documents/deepseek-harness/xiaox-workbench`（与 DSH 的 `default-workspace` 并列；该目录就是小X 的 DSH 工作区，也可改放到其他空目录）。已有同一仓库的检出时，在原目录使用 `git pull --ff-only`。若目标目录存放了其他内容，另选一个空目录。若 GitHub 要求认证，等用户授权后继续。若 Git 需要 Xcode 命令行工具，发起 macOS 安装并等用户确认。
-2. 在检出目录运行 `/bin/bash scripts/install-macos.sh`。脚本在项目内创建 Python 环境、编译图签读取器并准备离线导出设备清单所需的 Java 依赖。若需要 Homebrew，打开 [Homebrew 官网](https://brew.sh/) 提供的 macOS 安装包，等安装完成后续跑脚本。
+1. 识别当前系统。从用户给的 GitHub 地址通过 HTTPS 克隆到本机「文档」下的 `deepseek-harness/xiaox-workbench`。此目录就是小X 的 DSH 工作区。已有同一仓库的检出时，在原目录使用 `git pull --ff-only`。若目标目录存放了其他内容，另选一个空目录。
+   - Windows 若缺少 Git，先用 `winget install --exact --id Git.Git --source winget` 安装。安装后可用系统新会话的 `git` 或 `C:\Program Files\Git\cmd\git.exe` 继续克隆。若系统缺少 WinGet，先安装或更新微软的「应用安装程序」。
+   - Mac 若 Git 需要 Xcode 命令行工具，发起 macOS 安装并等用户确认。
+2. 在检出目录运行对应脚本。两种脚本都会准备本地 PDF 识别和离线 XLS 导出。
+   - Windows 用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1`。脚本用 WinGet 补装缺少的系统依赖，再在小X目录里准备 Python、OCR 和 Maven。遇到 Windows 安装确认时等用户确认并继续。
+   - Mac 用 `/bin/bash scripts/install-macos.sh`。若需要 Homebrew，打开 [Homebrew 官网](https://brew.sh/) 提供的 macOS 安装包，安装完成后续跑脚本。
 3. 脚本成功后，用 DSH 的 `plugin_manager` 工具执行 `install_bundle`，把脚本输出的 **`panel` 绝对路径** 作为安装来源并启用组合包 `@local/firecheck-workbench`。已有同一目录的安装时，确认插件已启用。若工具提示需要重启，告知用户关闭并重新打开 DSH。若当前会话缺少安装工具，请切到「创造模式」继续，或通过 DSH「插件 → 添加插件」安装该目录。
 
 ## 使用小X
@@ -25,7 +29,7 @@
 ## 文件和依赖
 
 - `panel/` 是 DeepSeek Harness 本地插件包。
-- `processors/` 包含处理器、macOS PDFKit/Vision 图签读取器与原生 XLS 写入器。`rules/` 保存工作区规则。
+- `processors/` 包含处理器、图签读取器与原生 XLS 写入器。Mac 的本地识别使用 PDFKit/Vision，Windows 使用 PDFium 和 RapidOCR。`rules/` 保存工作区规则。
 - 两项业务分别在 `02_equipment_lists/batches/`、`03_drawings/batches/` 保存原件副本、任务状态和产物。
 - Python 包版本见 `requirements.txt`。7z/RAR 支持本机 7-Zip 或 bsdtar。XLS 写入器使用 JDK、Maven 和本机 Maven 缓存。需要处理旧 Word `.doc` 时，需安装 LibreOffice。
 

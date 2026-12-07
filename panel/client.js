@@ -20,7 +20,9 @@ window.__ModuleLoader__.load({
     function detectInitialWorkspace() {
       try {
         if (pluginScriptUrl.startsWith('file://') && pluginScriptUrl.endsWith('/panel/client.js')) {
-          return decodeURIComponent(new URL('../', pluginScriptUrl).pathname).replace(/\/$/u, '');
+          const url = new URL('../', pluginScriptUrl);
+          const path = decodeURIComponent(url.pathname).replace(/\/$/u, '');
+          return url.host ? `//${url.host}${path}` : path.replace(/^\/(?=[A-Za-z]:\/)/u, '');
         }
       } catch {}
       return localStorage.getItem(workspaceCacheKey) || '';
@@ -645,7 +647,7 @@ window.__ModuleLoader__.load({
       };
       invoke.getWorkspace = () => workspace;
       invoke.setWorkspace = nextPath => {
-        const cleaned = typeof nextPath === 'string' ? nextPath.trim().replace(/\/+$/u, '') : '';
+        const cleaned = typeof nextPath === 'string' ? nextPath.trim().replace(/[\\/]+$/u, '') : '';
         if (!cleaned) throw Error('请输入有效的小X工作区路径。');
         workspace = cleaned;
         localStorage.setItem(workspaceCacheKey, workspace);
@@ -981,7 +983,7 @@ window.__ModuleLoader__.load({
         if (!chosen) return;
         const fullPath = window.__DSH_HOST_PATHS__?.pathFor?.(chosen);
         if (!fullPath) { setError('选取本机目录需要 DeepSeek Harness 桌面版。'); return; }
-        const dir = fullPath.replace(/\/[^/]+$/u, '').replace(/\/(?:panel|processors|rules|tests)(?:\/.*)?$/u, '');
+        const dir = fullPath.replaceAll('\\', '/').replace(/\/[^/]+$/u, '').replace(/\/(?:panel|processors|rules|tests)(?:\/.*)?$/u, '');
         if (dir) {
           setWorkspaceDraft(dir);
           applyWorkspacePath(dir);
@@ -1142,7 +1144,7 @@ window.__ModuleLoader__.load({
             updateDraft(job.kind, { project: job.project, files: sources }); navigate(job.kind);
           }), { disabled: busy }) : null,
           ...(!operation ? downloadButtons(job, busy, download) : []),
-          ...(!active.has(job.status) ? job.artifacts ?? [] : []).map(artifact => button(artifact.split('/').at(-1), () => action({ action: 'reveal', kind: job.kind, id: job.id, artifact }, () => {}), { key: artifact, title: '在 Finder 中显示', disabled: busy })),
+          ...(!active.has(job.status) ? job.artifacts ?? [] : []).map(artifact => button(artifact.split('/').at(-1), () => action({ action: 'reveal', kind: job.kind, id: job.id, artifact }, () => {}), { key: artifact, title: '在文件管理器中显示', disabled: busy })),
           button('打开批次文件夹', () => action({ action: 'reveal', kind: job.kind, id: job.id }, () => {}), { disabled: busy }))));
 
       const form = operation && h('section', { className: 'fc-card', 'aria-label': '新建批次' },

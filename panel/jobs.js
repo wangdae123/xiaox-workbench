@@ -3,12 +3,12 @@ import { randomUUID } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
 import { access, copyFile, lstat, mkdir, readFile, readdir, realpath, rename, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { basename, delimiter, extname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 
-export const workspace = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/u, '');
+export const workspace = resolve(fileURLToPath(new URL('../', import.meta.url)));
 const groups = {
   drawings: { name: '03_drawings', extensions: new Set(['.zip', '.rar', '.7z', '.pdf']) },
   equipment: { name: '02_equipment_lists', extensions: new Set(['.xls', '.xlsx', '.csv', '.doc', '.docx']) },
@@ -17,11 +17,20 @@ const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
 const running = new Map();
 const trashing = new Set();
 const activeStatuses = new Set(['copying', 'running', 'exporting']);
-const localRuntime = join(workspace, '.venv', 'bin', 'python');
-const runtime = existsSync(localRuntime) ? localRuntime : join(homedir(), '.local/share/agent-runtimes/python-office/bin/python');
-const runtimePath = `/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:${process.env.PATH ?? ''}`;
+const windows = process.platform === 'win32';
+const localRuntime = join(workspace, '.venv', windows ? 'Scripts/python.exe' : 'bin/python');
+const runtime = windows || existsSync(localRuntime) ? localRuntime : join(homedir(), '.local/share/agent-runtimes/python-office/bin/python');
+const toolPaths = windows ? [join(process.env.ProgramFiles ?? 'C:\\Program Files', '7-Zip')] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'];
+const workerEnv = { ...process.env, PATH: [...toolPaths, process.env.PATH ?? ''].join(delimiter), PYTHONUTF8: '1' };
 const workbench = join(workspace, 'processors/workbench.py');
+const windowsDesktop = join(workspace, 'processors/windows_desktop.py');
 const exec = promisify(execFile);
+
+function desktopAction(action, paths = []) {
+  if (windows) return exec(runtime, ['-B', windowsDesktop, action, ...paths], { env: workerEnv, windowsHide: true });
+  if (action === 'trash') return exec('/usr/bin/trash', paths);
+  return exec('/usr/bin/open', action === 'reveal' ? ['-R', ...paths] : paths);
+}
 
 function within(root, target) {
   const part = relative(root, target);
@@ -91,11 +100,8 @@ function startWorker(dir, operation, options, readVision) {
   return new Promise((done, reject) => {
     const child = spawn(runtime, ['-B', workbench, dir, operation], {
       cwd: workspace,
-      env: {
-        ...process.env,
-        PATH: runtimePath,
-        FIRECHECK_VISION_PIPE: readVision ? '1' : '',
-      },
+      env: { ...workerEnv, FIRECHECK_VISION_PIPE: readVision ? '1' : '' },
+      windowsHide: true,
       stdio: ['pipe', readVision ? 'pipe' : 'ignore', 'pipe'],
     });
     running.get(dir).worker = child;
@@ -153,7 +159,9 @@ export async function createJob({ kind, project, files }, { allowExternal = fals
   if (!Object.hasOwn(groups, kind)) throw Error('请选择业务类型。');
   const title = typeof project === 'string' ? project.trim() : '';
   if (!title || title.length > 100 || /^\.+$/u.test(title) || /[\x00-\x1f/\\]/u.test(title)) throw Error('请填写有效的项目名，长度不超过 100 字。');
-  await access(runtime, constants.X_OK).catch(() => { throw Error('找不到小X的 Python 环境，请先运行 scripts/install-macos.sh。'); });
+  await access(runtime, constants.X_OK).catch(() => {
+    throw Error(`找不到小X的 Python 环境，请先运行 scripts/install-${windows ? 'windows.ps1' : 'macos.sh'}。`);
+  });
   const group = groups[kind];
   const inputs = await fileInputs(files, group, allowExternal);
   const id = randomUUID();
@@ -292,6 +300,7 @@ function managedFolders(kind) {
 
 function safeRelativePath(path) {
   return typeof path === 'string' && !path.includes('\0')
+    && (!windows || !/[\\:]/u.test(path))
     && path.split('/').every(segment => segment && !segment.startsWith('.'));
 }
 
@@ -408,7 +417,7 @@ export async function trashHistoricalFiles({ kind, id, files }) {
       }
     }
     if (targets.size) {
-      await exec('/usr/bin/trash', [...targets.values()]).catch(() => {});
+      await desktopAction('trash', [...targets.values()]).catch(() => {});
       for (const [path, target] of targets) {
         try {
           await lstat(target);
@@ -427,7 +436,7 @@ export async function trashEmptyBatch({ kind, id }) {
   const dir = batchDir(kind, id);
   return withIdleBatch(dir, async canonical => {
     if (!await isEmptyBatch(canonical, kind)) throw Error('批次里仍有文件，已保留文件夹。');
-    await exec('/usr/bin/trash', [canonical]).catch(() => {
+    await desktopAction('trash', [canonical]).catch(() => {
       throw Error('无法将该批次文件夹移到废纸篓。');
     });
     return { removed: true };
@@ -451,8 +460,8 @@ export async function openArtifact({ kind, id, artifact }) {
   const dir = batchDir(kind, id);
   if (artifact === undefined) await readJob(dir);
   const target = artifact === undefined ? await canonicalBatchDir(dir) : await artifactTarget(dir, artifact);
-  await exec('/usr/bin/open', artifact === undefined ? [target] : ['-R', target]).catch(() => {
-    throw Error('Finder 无法打开此文件。');
+  await desktopAction(artifact === undefined ? 'open' : 'reveal', [target]).catch(() => {
+    throw Error('无法在文件管理器中打开。');
   });
 }
 
@@ -469,7 +478,9 @@ async function artifactTarget(dir, artifact) {
 export async function downloadArtifact({ kind, id, artifact }) {
   const dir = batchDir(kind, id);
   const target = await artifactTarget(dir, artifact);
-  const downloads = join(homedir(), 'Downloads');
+  const downloads = windows
+    ? (await desktopAction('downloads')).stdout.trim()
+    : join(homedir(), 'Downloads');
   await mkdir(downloads, { recursive: true, mode: 0o700 });
   const extension = extname(target);
   const stem = basename(target, extension);
@@ -488,7 +499,8 @@ export async function openSource(id, index) {
   const dir = batchDir('drawings', id);
   const proc = spawn(runtime, ['-B', workbench, dir, 'source'], {
     cwd: workspace,
-    env: { ...process.env, PATH: runtimePath },
+    env: workerEnv,
+    windowsHide: true,
     stdio: ['pipe', 'pipe', 'pipe'],
     timeout: 90_000,
   });
@@ -504,7 +516,7 @@ export async function openSource(id, index) {
   });
   const target = await realpath(JSON.parse(output));
   if (!within(await realpath(dir), target)) throw Error('无法定位该批次的 PDF。');
-  await exec('/usr/bin/open', [target]).catch(() => { throw Error('无法打开原图 PDF。'); });
+  await desktopAction('open', [target]).catch(() => { throw Error('无法打开原图 PDF。'); });
 }
 
 export function stopJobs() {

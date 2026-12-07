@@ -256,6 +256,14 @@ test('client opens with empty preferences from the new install directory', async
   assert.equal(invoke.getWorkspace(), path);
 });
 
+test('client resolves a Windows drive and decoded directory name from the script URL', async () => {
+  const { invoke } = await loadClientAndInvoke({
+    scriptUrl: 'file:///D:/My%20Docs/xiaox-workbench/panel/client.js',
+    remote: {},
+  });
+  assert.equal(invoke.getWorkspace(), 'D:/My Docs/xiaox-workbench');
+});
+
 test('client discovers moved workspace via HTTP runtime.json with zero sessions', async () => {
   const movedPath = '/Users/moved/work/firecheck';
   const { invoke, store } = await loadClientAndInvoke({

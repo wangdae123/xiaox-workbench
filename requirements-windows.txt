@@ -1,0 +1,6 @@
+-r requirements.txt
+pypdfium2==5.15.2
+Pillow==13.0.0
+rapidocr-onnxruntime==1.4.4
+onnxruntime==1.32.0
+Send2Trash==1.8.3

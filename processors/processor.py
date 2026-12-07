@@ -5,16 +5,18 @@ import hashlib
 import json
 import os
 import re
-import select
 import shutil
 import subprocess
-import time
 import unicodedata
 import zipfile
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
+from queue import Empty, Queue
+from threading import Thread
+
+from pdf_reader import reader_command
 
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -598,7 +600,7 @@ def _external_archive_entries(archive_path: Path) -> list[tuple[str, int, bool]]
     if seven_zip:
         try:
             result = subprocess.run(
-                [seven_zip, "l", "-slt", "-p", "--", str(archive_path)],
+                [seven_zip, "l", "-slt", "-sccUTF-8", "-p", "--", str(archive_path)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -702,7 +704,7 @@ def _extract_external_archive(archive_path: Path, dest: Path) -> None:
         dest.mkdir(parents=True, exist_ok=True)
         try:
             result = subprocess.run(
-                [seven_zip, "x", "-y", "-bd", "-bb0", "-p", f"-o{dest}", "--", str(archive_path)],
+                [seven_zip, "x", "-y", "-bd", "-bb0", "-sccUTF-8", "-p", f"-o{dest}", "--", str(archive_path)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -778,6 +780,11 @@ def _safe_extract_target(dest: Path, member_name: str) -> Path | None:
     if not parts or any(part == ".." for part in parts):
         return None
     if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+        return None
+    if os.name == "nt" and any(
+        PureWindowsPath(part).is_reserved() or part.endswith((" ", ".")) or re.search(r'[<>:"|?*\x00-\x1f]', part)
+        for part in parts
+    ):
         return None
     return dest.joinpath(*parts)
 
@@ -2243,9 +2250,8 @@ def _has_directory_layout(lines: list[dict]) -> bool:
 
 
 def _read_pdf_catalog(path: Path) -> bool:
-    reader = Path(__file__).with_name("titleblock_reader")
     try:
-        raw = subprocess.run([str(reader), "catalog-header", str(path)], capture_output=True, timeout=18, check=True)
+        raw = subprocess.run([*reader_command(), "catalog-header", str(path)], capture_output=True, timeout=18, check=True)
         lines = json.loads(raw.stdout)
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
@@ -2285,25 +2291,36 @@ def _narrow_title_fields(lines: list[dict]) -> dict[str, str]:
 
 
 class _TitleblockSession:
-    """Keep one titleblock_reader process alive per PDF page so the 7200px bitmap renders once."""
+    """Keep one PDF reader alive per page so it can reuse the rendered image."""
 
-    def __init__(self, executable: Path, path: Path):
-        self.executable = executable
+    def __init__(self, command: list[str], path: Path):
+        self.command = command
         self.path = path
         self.proc: subprocess.Popen | None = None
-        self._buffer = b""
+        self._replies: Queue[bytes] = Queue()
         self._failed = False
+
+    def _read_replies(self, stdout) -> None:
+        try:
+            for line in stdout:
+                self._replies.put(line)
+        except (OSError, ValueError):
+            pass
+        finally:
+            self._replies.put(b"")
 
     def __enter__(self) -> _TitleblockSession:
         try:
             self.proc = subprocess.Popen(
-                [str(self.executable), "ocr-session", str(self.path)],
+                [*self.command, "ocr-session", str(self.path)],
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
             )
         except OSError:
             self._failed = True
+        else:
+            Thread(target=self._read_replies, args=(self.proc.stdout,), daemon=True).start()
         return self
 
     def __exit__(self, *_) -> None:
@@ -2338,26 +2355,16 @@ class _TitleblockSession:
         except OSError:
             self._failed = True
             return 3, []
-        fd = self.proc.stdout.fileno()
-        deadline = time.monotonic() + timeout
-        while b"\n" not in self._buffer:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                self._failed = True
-                self.proc.kill()
-                return 3, []
-            ready, _, _ = select.select([fd], [], [], remaining)
-            if not ready:
-                self._failed = True
-                self.proc.kill()
-                return 3, []
-            chunk = os.read(fd, 65536)
-            if not chunk:
-                self._failed = True
-                code = self.proc.poll()
-                return (code if code is not None else 3), []
-            self._buffer += chunk
-        raw_line, self._buffer = self._buffer.split(b"\n", 1)
+        try:
+            raw_line = self._replies.get(timeout=timeout)
+        except Empty:
+            self._failed = True
+            self.proc.kill()
+            return 3, []
+        if not raw_line:
+            self._failed = True
+            code = self.proc.wait(timeout=2)
+            return code or 3, []
         try:
             reply = json.loads(raw_line.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
@@ -2366,15 +2373,15 @@ class _TitleblockSession:
 
 
 def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
-    executable = Path(__file__).with_name("titleblock_reader")
-    if not executable.is_file():
+    command = reader_command()
+    if not Path(command[-1]).is_file():
         return {}
     best: dict[str, str] = {}
     crop = path.parent / f".{path.name}.图签.png"
     heading_crop = path.parent / f".{path.name}.图面标题.png"
     whole_page = path.parent / f".{path.name}.整页.png"
     use_session = path.is_file() and vision_reader is None
-    session = _TitleblockSession(executable, path) if use_session else None
+    session = _TitleblockSession(command, path) if use_session else None
     try:
         if session is not None:
             session.__enter__()
@@ -2401,7 +2408,7 @@ def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
                     if returncode != 0:
                         continue
                 else:
-                    args = [str(executable), mode, str(path)]
+                    args = [*command, mode, str(path)]
                     if out_path is not None:
                         args.append(str(out_path))
                     result = subprocess.run(args, capture_output=True, timeout=25, check=False)
@@ -2446,7 +2453,7 @@ def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
         if not best.get("title") and vision_reader is not None:
             try:
                 subprocess.run(
-                    [str(executable), "page", str(path), str(whole_page)],
+                    [*command, "page", str(path), str(whole_page)],
                     capture_output=True, timeout=25, check=False,
                 )
             except (OSError, subprocess.TimeoutExpired):
@@ -2471,10 +2478,9 @@ def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
 
 
 def _split_pdf_pages(path: Path, destination: Path) -> list[Path]:
-    executable = Path(__file__).with_name("titleblock_reader")
     try:
         result = subprocess.run(
-            [str(executable), "split", str(path), str(destination)],
+            [*reader_command(), "split", str(path), str(destination)],
             capture_output=True, timeout=180, check=True,
         )
         count = int(result.stdout)
@@ -2491,10 +2497,9 @@ def _split_pdf_pages(path: Path, destination: Path) -> list[Path]:
 def _continuous_pdf_title(path: Path) -> str:
     if not re.search(r"计算书|设计说明书|消防(?:设计)?专篇", path.stem):
         return ""
-    executable = Path(__file__).with_name("titleblock_reader")
     try:
-        result = subprocess.run([str(executable), "document", str(path)],
-                                capture_output=True, timeout=8, check=True, text=True)
+        result = subprocess.run([*reader_command(), "document", str(path)],
+                                capture_output=True, timeout=8, check=True, encoding="utf-8")
     except (OSError, subprocess.SubprocessError):
         return ""
     text = _norm_for_match(result.stdout)
@@ -2929,7 +2934,7 @@ def _execute_pending_batch(
             continuous_documents = {}
             prescreened = {}
             for file_index, path in enumerate(files):
-                member = str(path.relative_to(extracted))
+                member = path.relative_to(extracted).as_posix()
                 if path.suffix.lower() == ".pdf" and not _is_system_path(member) and not _ignored_folder_reason(member):
                     reason = _pdf_admin_prescreen_reason(_parse_original_name(path.name)[2])
                     if reason:
@@ -3486,11 +3491,11 @@ def _execute_pending_batch(
 
         extracted_files = sorted(path for path in extract_dir.rglob("*") if path.is_file())
         plumbing_plan_scopes = _plumbing_plan_scopes(
-            [str(path.relative_to(extract_dir)) for path in extracted_files],
+            [path.relative_to(extract_dir).as_posix() for path in extracted_files],
             source_building, source_discipline, numeric_building_aliases,
         )
         recursive_flags = _drawing_group_flags(
-            [str(path.relative_to(extract_dir)) for path in extracted_files]
+            [path.relative_to(extract_dir).as_posix() for path in extracted_files]
         )
         plumbing_has_fire_plan = plumbing_has_fire_plan or recursive_flags[0]
         plumbing_has_fire_system_diagram = (
@@ -3510,7 +3515,7 @@ def _execute_pending_batch(
         )
 
         for extracted_file in extracted_files:
-            member_name = str(extracted_file.relative_to(extract_dir))
+            member_name = extracted_file.relative_to(extract_dir).as_posix()
             original_name = extracted_file.name
 
             def copy_extracted_member(target: Path, *, extracted_file=extracted_file) -> None:
