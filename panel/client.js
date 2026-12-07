@@ -1221,7 +1221,7 @@ window.__ModuleLoader__.load({
       const dialog = useRef(null);
       const isOpen = useSyncExternalStore(mode.subscribe, mode.snapshot);
       const [theme, setTheme] = useState(() => {
-        const saved = localStorage.getItem(themeKey) || localStorage.getItem(`${themeKey}:${defaultWorkspace}`);
+        const saved = localStorage.getItem(themeKey) || localStorage.getItem(`${themeKey}:${workspace}`);
         return Object.hasOwn(palettes, saved) ? saved : 'cobalt';
       });
       function changeTheme(next) {
