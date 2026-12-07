@@ -12,7 +12,7 @@
 
 收到安装请求后，直接在当前 Mac 上执行以下步骤。
 
-1. 从用户给的 GitHub 地址通过 HTTPS 克隆到 `~/Documents/xiaox-workbench`。已有同一仓库的检出时，在原目录使用 `git pull --ff-only`。若目标目录存放了其他内容，另选一个空目录。若 GitHub 要求认证，等用户授权后继续。若 Git 需要 Xcode 命令行工具，发起 macOS 安装并等用户确认。
+1. 从用户给的 GitHub 地址通过 HTTPS 克隆到 `~/Documents/deepseek-harness/xiaox-workbench`（与 DSH 的 `default-workspace` 并列；该目录就是小X 的 DSH 工作区，也可改放到其他空目录）。已有同一仓库的检出时，在原目录使用 `git pull --ff-only`。若目标目录存放了其他内容，另选一个空目录。若 GitHub 要求认证，等用户授权后继续。若 Git 需要 Xcode 命令行工具，发起 macOS 安装并等用户确认。
 2. 在检出目录运行 `/bin/bash scripts/install-macos.sh`。脚本在项目内创建 Python 环境、编译图签读取器并准备离线导出设备清单所需的 Java 依赖。若需要 Homebrew，打开 [Homebrew 官网](https://brew.sh/) 提供的 macOS 安装包，等安装完成后续跑脚本。
 3. 脚本成功后，用 DSH 的 `plugin_manager` 工具执行 `install_bundle`，把脚本输出的 **`panel` 绝对路径** 作为安装来源并启用组合包 `@local/firecheck-workbench`。已有同一目录的安装时，确认插件已启用。若工具提示需要重启，告知用户关闭并重新打开 DSH。若当前会话缺少安装工具，请切到「创造模式」继续，或通过 DSH「插件 → 添加插件」安装该目录。
 
