@@ -36,7 +36,8 @@ python="$root/.venv/bin/python"
 echo '正在准备图纸识别和设备清单导出…'
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/xiaox-install.XXXXXX")"
 trap 'rm -f "$scratch/titleblock_reader"; rmdir "$scratch"' EXIT
-xcrun swiftc -O processors/titleblock_reader.swift -o "$scratch/titleblock_reader"
+xcrun swiftc -O -module-cache-path "$root/.venv/swift-module-cache" \
+  processors/titleblock_reader.swift -o "$scratch/titleblock_reader"
 mv -f "$scratch/titleblock_reader" processors/titleblock_reader
 
 PYTHONPATH="$root/processors" "$python" -B - <<'PY'
