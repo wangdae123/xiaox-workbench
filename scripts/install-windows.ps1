@@ -86,8 +86,8 @@ Invoke-Checked $python @('-B', '-c', 'from windows_pdf_reader import ocr_engine;
 Write-Host '正在准备设备清单的离线 XLS 导出…'
 $mavenName = 'apache-maven-3.9.12'
 $mavenRoot = Join-Path $venv $mavenName
-$maven = Join-Path $mavenRoot 'bin\mvn.cmd'
-if (!(Test-Path -LiteralPath $maven)) {
+$mavenConfig = Join-Path $mavenRoot 'bin\m2.conf'
+if (!(Test-Path -LiteralPath $mavenConfig)) {
     $stage = Join-Path $venv ('maven-download-' + [guid]::NewGuid())
     New-Item -ItemType Directory -Path $stage | Out-Null
     try {
@@ -106,7 +106,13 @@ if (!(Test-Path -LiteralPath $maven)) {
 $pom = Join-Path $repo 'processors\poi\pom.xml'
 $target = Join-Path $repo 'processors\poi\target'
 $dependencies = Join-Path $target 'dependencies.txt'
-Invoke-Checked $maven @('-B', '-q', '-f', $pom, 'compile',
+$mavenBoot = Get-ChildItem -LiteralPath (Join-Path $mavenRoot 'boot') -Filter 'plexus-classworlds-*.jar' -File
+$java = Join-Path $javaHome 'bin\java.exe'
+# Invoke Java directly so the Maven batch launcher does not reinterpret Unicode checkout paths.
+Invoke-Checked $java @('-classpath', $mavenBoot.FullName, "-Dclassworlds.conf=$mavenConfig",
+    "-Dmaven.home=$mavenRoot", "-Dmaven.multiModuleProjectDirectory=$repo",
+    "-Dmaven.repo.local=$(Join-Path $venv 'maven-repository')",
+    'org.codehaus.plexus.classworlds.launcher.Launcher', '-B', '-q', '-f', $pom, 'compile',
     'org.apache.maven.plugins:maven-dependency-plugin:3.8.1:build-classpath', "-Dmdep.outputFile=$dependencies")
 $classpath = (Join-Path $target 'classes') + ';' + [IO.File]::ReadAllText($dependencies).Trim()
 [IO.File]::WriteAllText((Join-Path $target 'poi-classpath.txt'), $classpath, $utf8)
