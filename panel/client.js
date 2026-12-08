@@ -176,6 +176,9 @@ window.__ModuleLoader__.load({
         display:flex; flex-wrap:wrap; gap:7px; justify-content:flex-end; align-items:center; padding:7px clamp(18px,3.4vw,44px);
         min-height:max(50px,var(--dsh-frame-top-clearance,0px)); flex:none;
       }
+      html:is([data-windows-titlebar],[data-platform="win32"]) .fc-topbar {
+        padding-block-start:calc(7px + var(--dsh-frame-chrome-top,var(--dsh-frame-top-clearance,40px)));
+      }
       .fc-topbar :is(button,label,select) { -webkit-app-region:no-drag; }
       .fc-theme { position:relative; display:inline-flex; align-items:center; }
       .fc-theme svg { position:absolute; left:10px; pointer-events:none; color:var(--fc-accent); }
