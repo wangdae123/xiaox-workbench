@@ -136,6 +136,17 @@ class BuildingSeparationTests(unittest.TestCase):
                 self.assertEqual(len(output.namelist()), 1)
                 self.assertEqual(Path(output.namelist()[0]).parts[:-1], ("建筑",))
 
+    def test_package_discipline_does_not_override_its_drawings(self):
+        self.assertEqual(processor._drawing_discipline(
+            "地下室-装修电气.pdf", "-1F空调平面图（左上）", "", "装修",
+        ), "电气")
+        self.assertEqual(processor._drawing_discipline(
+            "扫描件.pdf", "-1F平面图", "", "装修", code="电施-13",
+        ), "电气")
+        self.assertEqual(processor._drawing_discipline(
+            "扫描件.pdf", "-1F平面图", "", "装修",
+        ), "装修")
+
 
 class DrawingNameCleanupTests(unittest.TestCase):
     def test_fire_plan_deduplication_stays_within_indoor_or_outdoor_scope(self):
@@ -919,6 +930,21 @@ class TitleblockProcessingTests(unittest.TestCase):
         )
         self.assertEqual(resolved.get("title"), "首层消防给水平面图")
         self.assertEqual(resolved.get("method"), "本地OCR")
+
+    def test_flash_can_correct_a_faint_sideways_title(self):
+        title = "-1F插座平面图（左上）"
+
+        def read_vision(path, fields):
+            self.assertIn("title", fields)
+            return {"title": {"value": title, "evidence": title}}
+
+        result = processor._resolve_pdf_fields(
+            Path("14.pdf"), {"title": "-1F編摩平面图（左上）", "method": processor._SIDEWAYS_FOCUS_METHOD},
+            filename_title="", filename_code="", source_discipline="电气", source_building="",
+            page_number=14, read_vision=read_vision,
+        )
+        self.assertEqual(result["title"], title)
+        self.assertEqual(result["method"], processor._FLASH_METHOD)
 
     def test_floor_code_handles_space_separated_arabic_and_chinese_floors(self):
         self.assertEqual(processor._floor_code("3 5层平面图"), "03")

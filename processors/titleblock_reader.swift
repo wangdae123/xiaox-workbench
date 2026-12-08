@@ -122,6 +122,8 @@ final class PageProcessor {
 
     private func cropRect(for mode: String) -> CGRect {
         switch mode {
+        case "portrait-left-title", "portrait-right-title", "vision-left-title", "vision-right-title":
+            return CGRect(x: 0.925, y: 0.032, width: 0.074, height: 0.071)
         case "sheet-column", "vision-column": return CGRect(x: 0.918, y: 0.008, width: 0.08, height: 0.24)
         case "catalog-header": return CGRect(x: 0.026, y: 0.63, width: 0.90, height: 0.365)
         case "vision-title": return CGRect(x: 0.76, y: 0.028, width: 0.228, height: 0.18)
@@ -174,6 +176,7 @@ final class PageProcessor {
         let titleRegion = requestedMode == "title-region" || requestedMode == "portrait-right"
         let mode = titleRegion ? "corner" : requestedMode
         let visionCrop = mode.hasPrefix("vision-")
+        let portraitTitle = ["portrait-left-title", "portrait-right-title", "vision-left-title", "vision-right-title"].contains(mode)
 
         if mode == "text" {
             var lines: [Line] = []
@@ -194,15 +197,15 @@ final class PageProcessor {
             return (0, lines)
         }
 
-        if ["portrait-right", "vision-right", "vision-notice"].contains(requestedMode) && height <= width {
+        if (portraitTitle || ["portrait-right", "vision-right", "vision-notice"].contains(requestedMode)) && height <= width {
             return (4, [])
         }
         guard let rendered = renderBitmap(forPageMode: mode == "page") else { return (3, []) }
         let full: CGImage
-        if (titleRegion || mode == "sheet-column" || visionCrop && mode != "vision-notice") && rendered.height > rendered.width {
+        if (portraitTitle || titleRegion || mode == "sheet-column" || visionCrop && mode != "vision-notice") && rendered.height > rendered.width {
             // Some CAD exports store a landscape drawing sideways in a portrait page,
             // with no PDF rotation metadata. Rotate only the OCR bitmap.
-            let right = ["portrait-right", "vision-right"].contains(requestedMode)
+            let right = ["portrait-right", "vision-right", "portrait-right-title", "vision-right-title"].contains(requestedMode)
             guard let upright = orientedBitmap(from: rendered, right: right) else { return (3, []) }
             full = upright
         } else {
@@ -215,13 +218,18 @@ final class PageProcessor {
                                height: crop.height * CGFloat(full.height)).integral
         guard let original = full.cropping(to: imageCrop) else { return (3, []) }
         let image: CGImage
-        if ["sheet-column", "vision-column", "catalog-header", "notice-header", "vision-notice"].contains(mode) {
+        if portraitTitle || ["sheet-column", "vision-column", "catalog-header", "notice-header", "vision-notice"].contains(mode) {
             // The red stamp overlaps some printed headers. The red channel retains
             // the underlying black text while attenuating the red ink.
             let channel = CIVector(x: 1, y: 0, z: 0, w: 0)
-            let adjusted = CIImage(cgImage: original).applyingFilter("CIColorMatrix", parameters: [
+            var adjusted = CIImage(cgImage: original).applyingFilter("CIColorMatrix", parameters: [
                 "inputRVector": channel, "inputGVector": channel, "inputBVector": channel,
             ])
+            if portraitTitle {
+                adjusted = adjusted.applyingFilter("CIColorControls", parameters: [
+                    kCIInputContrastKey: 2.0, kCIInputBrightnessKey: 0.16,
+                ]).transformed(by: CGAffineTransform(scaleX: 2, y: 2))
+            }
             image = ciContext.createCGImage(adjusted, from: adjusted.extent) ?? original
         } else if mode == "right-detail" || mode == "title-bottom" {
             let adjusted = CIImage(cgImage: original).applyingFilter("CIColorControls", parameters: [
@@ -243,15 +251,17 @@ final class PageProcessor {
 
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["zh-Hans", "zh-Hant", "en-US"]
-        request.usesLanguageCorrection = true
+        request.recognitionLanguages = portraitTitle ? ["zh-Hans", "en-US"] : ["zh-Hans", "zh-Hant", "en-US"]
+        request.usesLanguageCorrection = !portraitTitle
         do {
             try VNImageRequestHandler(cgImage: image).perform([request])
         } catch {
             return (3, [])
         }
         var lines = (request.results ?? []).compactMap { observation -> Line? in
-            guard let candidate = observation.topCandidates(1).first, candidate.confidence >= 0.5 else { return nil }
+            // The caller accepts a sideways title only when it aligns with the printed field label.
+            guard let candidate = observation.topCandidates(1).first,
+                  candidate.confidence >= (portraitTitle ? 0.25 : 0.5) else { return nil }
             return Line(candidate.string, observation.boundingBox)
         }
         if titleRegion || ["title-bottom", "right", "sheet-column"].contains(mode) {

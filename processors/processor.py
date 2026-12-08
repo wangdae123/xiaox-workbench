@@ -1118,10 +1118,8 @@ def _plumbing_plan_group_key(
         candidate for candidate in (context_building, named_building, source_building)
         if candidate and candidate != "待确认" and not _is_noise_building_part(candidate)
     ), "")
-    discipline = (
-        context_discipline or source_discipline or _discipline_from_code(code)
-        or _discipline_from_text(Path(member_name).name)
-        or _fallback_discipline_from_title(renamed)
+    discipline = _drawing_discipline(
+        Path(member_name).name, renamed, context_discipline, source_discipline, filename_code=code,
     )
     return str(Path(member_name).parent), _norm_for_match(building), discipline
 
@@ -1388,6 +1386,9 @@ def _discipline_from_code(code: str) -> str:
     exported = re.fullmatch(_DESIGN_EXPORT_CODE, code)
     if exported:
         return _DESIGN_EXPORT_DISCIPLINES[exported[1]]
+    chinese = re.fullmatch(r"(电施|强电施|弱电施|建施|水施|消水施|消水改|暖施|装施)[-‐‑–—_.]?\d+[A-Z0-9.-]*", code)
+    if chinese:
+        return _discipline_from_text(chinese[1])
     code = re.sub(r"^\d{1,3}-(?=[A-Z]+-)", "", code)
     match = re.fullmatch(r"([A-Z]+)(?:[-_‐‑–—](?:[A-Z]+-)*[\dA-Z][\dA-Z.\-]*|\d[\dA-Z.\-]*)?", code)
     if not match:
@@ -1402,6 +1403,22 @@ def _discipline_from_code(code: str) -> str:
     if prefix in {"J", "JS", "JZ"}:
         return "建筑"
     return ""
+
+
+def _drawing_discipline(
+    name: str, title: str, context: str, package: str, *,
+    code: str = "", titleblock: str = "", filename_code: str = "",
+) -> str:
+    return (
+        _discipline_from_text(titleblock)
+        or context
+        or _discipline_from_code(code)
+        or _discipline_from_text(name)
+        or _discipline_from_text(title)
+        or package
+        or _discipline_from_code(filename_code)
+        or _fallback_discipline_from_title(title)
+    )
 
 
 def _strip_before_drawing_title(value: str) -> str:
@@ -2386,13 +2403,16 @@ def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
         if session is not None:
             session.__enter__()
         for mode, method in (
-            ("text", "图签文字"), ("sheet-column", "窄栏图签OCR"), ("title-region", "图签裁切OCR"), ("right-detail", "右侧图签增强OCR"),
+            ("text", "图签文字"), ("portrait-left-title", _SIDEWAYS_FOCUS_METHOD),
+            ("sheet-column", "窄栏图签OCR"), ("title-region", "图签裁切OCR"), ("right-detail", "右侧图签增强OCR"),
             ("title-bottom", "右下图签增强OCR"),
-            ("right", "本地OCR"), ("corner", "本地OCR"), ("portrait-right", "旋正图签OCR"), ("bottom", "本地OCR"),
+            ("right", "本地OCR"), ("corner", "本地OCR"), ("portrait-right-title", _SIDEWAYS_FOCUS_METHOD),
+            ("portrait-right", "旋正图签OCR"), ("bottom", "本地OCR"),
             ("notice-header", "变更通知表头OCR"),
             ("heading", "图面上方标题OCR"), ("caption", "图面图名OCR"),
         ):
-            if best.get("title") and mode not in {"title-region", "title-bottom", "right"}:
+            weak_sideways_title = best.get("method") == _SIDEWAYS_FOCUS_METHOD
+            if best.get("title") and not weak_sideways_title and mode not in {"title-region", "title-bottom", "right"}:
                 continue
             out_path: Path | None = None
             if mode != "text" and vision_reader is not None:
@@ -2426,6 +2446,8 @@ def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
                     fields = {"title": title} if title else {}
                 else:
                     fields = _titleblock_fields([line for line in lines if not line.get("titleCell")])
+                    if method == _SIDEWAYS_FOCUS_METHOD and fields.get("title"):
+                        fields["title"] = re.sub(r"^([+-]?\s*\d+)\s*阝(?=\s*[\u3400-\u9fff])", r"\1F", fields["title"])
                     if mode == "sheet-column":
                         fields.update(_narrow_title_fields(lines))
                     if mode in {"sheet-column", "title-region", "title-bottom", "right", "corner", "portrait-right"}:
@@ -2437,7 +2459,7 @@ def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
             except (OSError, ValueError, subprocess.TimeoutExpired):
                 continue
             if _valid_titleblock_title(fields.get("title", "")):
-                if not best.get("title") or (
+                if not best.get("title") or (weak_sideways_title and method not in _LOW_CONFIDENCE_OCR_METHODS) or (
                     best["method"] != "图签文字"
                     and _more_complete_sheet_title(fields["title"], best["title"])
                 ):
@@ -2448,7 +2470,8 @@ def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
                 ):
                     if key != "code" or re.search(r"\d", fields[key]):
                         best[key] = fields[key]
-            if best.get("title") and _discipline_from_text(best.get("discipline", "")) and (best.get("code") or mode == "right"):
+            if (best.get("title") and best["method"] != _SIDEWAYS_FOCUS_METHOD
+                    and _discipline_from_text(best.get("discipline", "")) and (best.get("code") or mode == "right")):
                 return best
         if not best.get("title") and vision_reader is not None:
             try:
@@ -2563,6 +2586,7 @@ def _more_complete_sheet_title(source_title: str, recognized_title: str, method:
 
 _PAPER_SIZE_PREFIX = re.compile(r"^[（(]A[0-4](?:\s*\+\s*\d+(?:\.\d+)?)?[）)]\s*", re.I)
 _FLASH_METHOD = "DeepSeek Flash 图签"
+_SIDEWAYS_FOCUS_METHOD = "旋正窄栏图签OCR"
 _FILENAME_METHOD = "按文件名整理"
 _GENERIC_METHOD = "自动编号"
 
@@ -2589,7 +2613,7 @@ def _sheet_code(value: str) -> bool:
                              _norm_for_match(value)))
 
 
-_LOW_CONFIDENCE_OCR_METHODS = {"图面上方标题OCR", "图面图名OCR"}
+_LOW_CONFIDENCE_OCR_METHODS = {"图面上方标题OCR", "图面图名OCR", _SIDEWAYS_FOCUS_METHOD}
 _EPHEMERAL_RECORD_KEYS = {"unresolved_conflict", "conflict_alt", "local_title_alt", "vision_failed", "reused"}
 _TRUSTED_DELETION_METHODS = {"原图图签核对", "整册PDF封面标题", "图签文字"}
 
@@ -2690,7 +2714,9 @@ def _resolve_pdf_fields(
     )
     needed = []
     partial_schedule = title == "门窗表" and local.get("method") == "图面上方标题OCR"
-    if not _valid_titleblock_title(local_title) or title_conflict or partial_schedule:
+    sideways_title = local.get("method") == _SIDEWAYS_FOCUS_METHOD
+    local_title_valid = _valid_titleblock_title(local_title)
+    if not local_title_valid or title_conflict or partial_schedule or sideways_title:
         needed.append("title")
     if (local.get("code_method") != "原图图签核对"
             and ((not _sheet_code(local_code) and (local_code or filename_code or "title" in needed)) or code_conflict)):
@@ -2716,6 +2742,7 @@ def _resolve_pdf_fields(
             )
             introduced_delete = (
                 bool(_delete_reason(vision["title"], source_discipline, vision["title"]))
+                and (comparable or local_title_valid and not sideways_title)
                 and not any(_delete_reason(item, source_discipline, item) for item in (filename_title, local_title) if item)
             )
             if dropped_protection or introduced_delete:
@@ -2729,7 +2756,7 @@ def _resolve_pdf_fields(
             result["code_method"] = _FLASH_METHOD
         if vision:
             result["vision"] = "1"
-    if partial_schedule and not result.get("title"):
+    if (partial_schedule or sideways_title and not title_conflict) and local_title_valid and not result.get("title"):
         result.update(title=local_title, method=local["method"])
     elif title_conflict and not result.get("title") and _valid_titleblock_title(local_title):
         method = local.get("method", "")
@@ -3025,8 +3052,9 @@ def _execute_pending_batch(
                         record = _resolve_pdf_fields(
                             path, local, filename_title=_filename_drawing_title(original_name, guess),
                             filename_code=code,
-                            source_discipline=(context_discipline or default_discipline or _discipline_from_code(code)
-                                               or _discipline_from_text(guess) or _fallback_discipline_from_title(guess)),
+                            source_discipline=_drawing_discipline(
+                                original_name, guess, context_discipline, default_discipline, filename_code=code,
+                            ),
                             source_building=fallback, page_number=page_number, read_vision=read_vision,
                         )
                         cacheable = {k: v for k, v in record.items() if k not in _EPHEMERAL_RECORD_KEYS}
@@ -3069,13 +3097,10 @@ def _execute_pending_batch(
                     label = ""
                 if label == "待确认" or _is_project_level_building(label, project_name):
                     label = ""
-                discipline = (
-                    _discipline_from_text(record.get("discipline", ""))
-                    or context_discipline or default_discipline
-                    or _discipline_from_code(record.get("code", ""))
-                    or _discipline_from_code(code)
-                    or _discipline_from_text(record.get("title", ""))
-                    or _fallback_discipline_from_title(record.get("title", ""))
+                discipline = _drawing_discipline(
+                    original_name, record.get("title", ""), context_discipline, default_discipline,
+                    code=record.get("code", "") if record.get("code_method") != _FILENAME_METHOD else "",
+                    titleblock=record.get("discipline", ""), filename_code=code,
                 )
                 record.update(resolved_building=label, fallback_building=fallback, resolved_discipline=discipline)
                 if label and not record.get("discard"):
@@ -3186,14 +3211,9 @@ def _execute_pending_batch(
             building_candidate
             or (project_name if not use_building_level else "待确认单体")
         )
-        discipline = (
-            context_discipline
-            or source_discipline
-            or _discipline_from_code(code)
-            or _discipline_from_text(original_name)
-            or _fallback_discipline_from_title(renamed)
-            or "待确认专业"
-        )
+        discipline = _drawing_discipline(
+            original_name, renamed, context_discipline, source_discipline, filename_code=code,
+        ) or "待确认专业"
         record = pdf_records.get((zip_path, member_name, page_number))
         if record is not None and record.get("failure"):
             rows.append({

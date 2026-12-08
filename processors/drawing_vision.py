@@ -15,7 +15,7 @@ from pdf_reader import reader_command
 class VisionPipe:
     _ALL_MODES = (
         "vision-corner", "vision-title", "vision-notice",
-        "vision-column", "vision-right", "vision-heading",
+        "vision-column", "vision-right", "vision-heading", "vision-left-title", "vision-right-title",
     )
 
     def __init__(self):
@@ -55,7 +55,16 @@ class VisionPipe:
                 return {}
             # Standard bottom-right titleblock + close-up first. On landscape drawings,
             # pair narrow-column + heading in one second pass instead of sending an 8% sliver first.
-            if "vision-notice" in crops or "vision-right" in crops:
+            portrait = "vision-notice" in crops or "vision-right" in crops
+            if portrait and ("vision-left-title" in crops or "vision-right-title" in crops):
+                rounds = (
+                    ("vision-corner", "vision-left-title"),
+                    ("vision-notice", "vision-column"),
+                    ("vision-right", "vision-right-title"),
+                    ("vision-title", "vision-heading"),
+                )
+            elif portrait:
+                # Keep the standard portrait crops for readers without focused title crops.
                 rounds = (
                     ("vision-corner", "vision-title"),
                     ("vision-notice", "vision-column"),
