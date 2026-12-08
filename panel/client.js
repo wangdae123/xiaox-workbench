@@ -118,6 +118,7 @@ window.__ModuleLoader__.load({
       native: 'M13 5h6v6m0-6-8 8m6 0v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h5',
       upload: 'M12 15V4m-4 4 4-4 4 4M4 15v4a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-4',
       download: 'M12 4v12m-4-4 4 4 4-4M4 16v3a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1v-3',
+      update: 'M20 7v5h-5M4 17v-5h5m-5 0a8 8 0 0 1 13.7-5.6L20 9m-16 6 2.3 2.6A8 8 0 0 0 20 12',
       palette: 'M12 3a9 9 0 1 0 0 18h1a1.5 1.5 0 0 0 1.1-2.5 1.5 1.5 0 0 1 1.1-2.5H17a4 4 0 0 0 4-4 9 9 0 0 0-9-9Z M7.5 11h.01m2-4h.01m5 0h.01m3 3.5h.01',
       arrow: 'M4 12h15m-6-6 6 6-6 6',
     };
@@ -171,6 +172,14 @@ window.__ModuleLoader__.load({
         color:var(--fc-rail-accent,var(--fc-accent)); background:var(--fc-rail-active,var(--fc-accent-bg)); font-weight:690;
       }
       .fc-nav button:focus-visible { outline-color:var(--fc-rail-accent,var(--fc-accent)); outline-offset:-2px; }
+      .fc-update { flex:none; margin-top:auto; padding:10px 13px 14px; }
+      .fc-update .fc-btn {
+        width:100%; color:var(--fc-rail-fg,var(--fc-fg)); background:transparent;
+        border-color:var(--fc-rail-line,var(--fc-border));
+      }
+      .fc-update .fc-btn:hover:not(:disabled) { background:var(--fc-rail-hover,var(--fc-hover)); }
+      .fc .fc-update p { font-size:12px; overflow-wrap:anywhere; color:var(--fc-rail-muted,var(--fc-muted)); }
+      .fc .fc-update p:not(:empty) { margin:6px 2px 0; max-height:7em; overflow:auto; }
       .fc-main { min-width:0; min-height:0; display:flex; flex-direction:column; }
       .fc-topbar {
         display:flex; flex-wrap:wrap; gap:7px; justify-content:flex-end; align-items:center; padding:7px clamp(18px,3.4vw,44px);
@@ -449,6 +458,7 @@ window.__ModuleLoader__.load({
         .fc { grid-template-columns:76px minmax(0,1fr); }
         .fc-brand { justify-content:center; margin:14px 8px 24px; } .fc-brand strong { display:none; }
         .fc-nav { padding:0 6px; } .fc-nav button { flex-direction:column; gap:3px; padding:7px 1px; font-size:11px; }
+        .fc-update { padding-inline:6px; } .fc-update .fc-btn { padding-inline:3px; }
         .fc-home-grid { grid-template-columns:minmax(0,1fr); } .fc-start { min-height:96px; }
         .fc-welcome { min-height:150px; padding:24px; } .fc-welcome::after { right:-18%; width:65%; }
         .fc-history button { grid-template-columns:minmax(0,1fr) auto; } .fc-history .fc-kind,.fc-history time { display:none; }
@@ -921,6 +931,42 @@ window.__ModuleLoader__.load({
               button('移到废纸篓', deleteFiles, { danger: true }))) : null));
     }
 
+    function WorkbenchUpdate({ invoke, isOpen, disabled }) {
+      const [status, setStatus] = useState(null);
+      const phase = status?.phase;
+      const updating = phase === 'checking' || phase === 'installing';
+      const shouldCheck = status === null || updating;
+      useEffect(() => {
+        if (!isOpen || !shouldCheck) return;
+        let stopped = false;
+        let timer;
+        async function check() {
+          try {
+            const result = await invoke({ action: 'update-status' });
+            if (stopped) return;
+            setStatus(result);
+            if (result.phase === 'checking' || result.phase === 'installing') timer = setTimeout(check, 1000);
+          } catch (error) {
+            if (!stopped) setStatus({ phase: 'error', message: error.message });
+          }
+        }
+        timer = setTimeout(check, 350);
+        return () => { stopped = true; clearTimeout(timer); };
+      }, [invoke, isOpen, shouldCheck]);
+
+      async function update() {
+        setStatus({ phase: 'requesting', message: '正在检查 GitHub 更新…' });
+        try { setStatus(await invoke({ action: 'update' })); }
+        catch (error) { setStatus({ phase: 'error', message: error.message }); }
+      }
+
+      return h('div', { className: 'fc-update' },
+        button(h(React.Fragment, null, icon('update', 15), '更新'), update, {
+          disabled: disabled || updating || phase === 'requesting' || phase === 'restart',
+        }),
+        h('p', { role: 'status' }, status?.message || null));
+    }
+
     function Workbench({ invoke, toNative, isOpen, theme, changeTheme }) {
       const [page, setPage] = useState('home');
       const [drafts, setDrafts] = useState({});
@@ -1172,7 +1218,8 @@ window.__ModuleLoader__.load({
           h('div', { className: 'fc-brand' }, h('span', { className: 'fc-mark' }, icon('brand', 23)), h('strong', null, '小X')),
           h('nav', { className: 'fc-nav', 'aria-label': '小X 导航' }, Object.entries(navigation).map(([key, label]) => h('button', {
             key, type: 'button', 'aria-current': page === key ? 'page' : undefined, disabled: deletingFiles, onClick: () => navigate(key),
-          }, icon(key, 18), label)))),
+          }, icon(key, 18), label))),
+          page === 'home' ? h(WorkbenchUpdate, { invoke, isOpen, disabled: busy || running || deletingFiles || workspaceMissing }) : null),
         h('div', { className: 'fc-main' }, h('div', { className: 'fc-topbar', 'data-window-drag': true },
           h('label', { className: 'fc-theme', title: '切换界面配色' },
             icon('palette', 16), h('select', { 'aria-label': '切换界面配色', value: theme, onChange: event => changeTheme(event.target.value) },

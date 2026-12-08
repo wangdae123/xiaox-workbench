@@ -4,6 +4,7 @@ __pycache__/
 .venv/
 .env
 .env.*
+/.xiaox-install-pending
 /02_equipment_lists/*
 !/02_equipment_lists/templates/
 /02_equipment_lists/templates/*

@@ -1,14 +1,18 @@
 import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { createDrawingVision } from './drawing-vision.js';
+import { createUpdater } from './update.js';
 import {
-  createJob, downloadArtifact, exportJob, getJob, getPhase, jobSources, listHistoricalFiles, listJobs,
+  createJob, downloadArtifact, exportJob, getJob, getPhase, hasActiveJobs, jobSources, listHistoricalFiles, listJobs,
   openArtifact, openSource, retryDrawingJob, stopJobs, trashEmptyBatch, trashHistoricalFiles, workbenchOverview, workspace,
 } from './jobs.js';
 
 export const inject = ['commands'];
 
 const runtimeDescriptor = fileURLToPath(new URL('./runtime.json', import.meta.url));
+const fileOperations = new Set(['start', 'retry-drawings', 'export', 'trash-files', 'trash-empty-batch', 'source', 'reveal', 'download']);
+let fileOperationsInFlight = 0;
+const updater = createUpdater(workspace, { isBusy: () => fileOperationsInFlight > 0 || hasActiveJobs() });
 
 async function syncRuntimeDescriptor() {
   const expected = JSON.stringify({ workspace });
@@ -32,6 +36,7 @@ export function apply(ctx) {
       input: { hint: '{"action":"list"}' },
       recordInput: false,
       async handler({ agent, rawInput }) {
+        let workingOnFiles = false;
         try {
           if (rawInput.length > 500_000) throw Error('请求过长。');
           const args = rawInput.trim() ? JSON.parse(rawInput) : { action: 'list' };
@@ -42,8 +47,15 @@ export function apply(ctx) {
           if (!cwd || await realpath(cwd) !== await realpath(workspace)) {
             throw Error('小X 操作需要从 firecheck 工作区发起。');
           }
+          if (fileOperations.has(args.action)) {
+            updater.assertReady();
+            workingOnFiles = true;
+            fileOperationsInFlight += 1;
+          }
           let payload;
           switch (args.action) {
+            case 'update': payload = updater.start(); break;
+            case 'update-status': payload = updater.status(); break;
             case 'list': payload = await listJobs(); break;
             case 'overview': payload = await workbenchOverview(args.tracked); break;
             case 'files': payload = await listHistoricalFiles(); break;
@@ -63,6 +75,8 @@ export function apply(ctx) {
           return { kind: 'success', text: JSON.stringify(payload) };
         } catch (error) {
           return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+        } finally {
+          if (workingOnFiles) fileOperationsInFlight -= 1;
         }
       },
     });
