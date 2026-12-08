@@ -525,3 +525,7 @@ export function stopJobs() {
     ticket.worker?.kill();
   }
 }
+
+export function hasActiveJobs() {
+  return running.size > 0 || trashing.size > 0;
+}

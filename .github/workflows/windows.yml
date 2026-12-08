@@ -34,6 +34,6 @@ jobs:
         run: .\scripts\install-windows.ps1
       - name: Verify the panel and installed workflows
         run: |
-          node --test tests/test_panel.mjs
+          node --test tests/test_panel.mjs tests/test_update.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/windows-smoke.mjs
