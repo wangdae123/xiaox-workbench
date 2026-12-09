@@ -12,7 +12,7 @@ const statusText = {
   checking: '正在检查 GitHub 更新…',
   installing: '正在安装更新…',
   latest: '已是最新版。',
-  restart: '更新已安装，请重新打开 DSH。',
+  restart: '更新已安装。请完全退出 DSH 后重开。',
 };
 
 function gitProgram() {

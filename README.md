@@ -18,13 +18,15 @@
 2. 在检出目录运行对应脚本。两种脚本都会准备本地 PDF 识别和离线 XLS 导出。
    - Windows 用 `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-windows.ps1`。脚本用 WinGet 补装缺少的系统依赖，再在小X目录里准备 Python、OCR 和 Maven。遇到 Windows 安装确认时等用户确认并继续。
    - Mac 用 `/bin/bash scripts/install-macos.sh`。若需要 Homebrew，打开 [Homebrew 官网](https://brew.sh/) 提供的 macOS 安装包，安装完成后续跑脚本。
-3. 脚本成功后，用 DSH 的 `plugin_manager` 工具执行 `install_bundle`，把脚本输出的 **`panel` 绝对路径** 作为安装来源并启用组合包 `@local/firecheck-workbench`。已有同一目录的安装时，确认插件已启用。若工具提示需要重启，告知用户关闭并重新打开 DSH。若当前会话缺少安装工具，请切到「创造模式」继续，或通过 DSH「插件 → 添加插件」安装该目录。
+3. 脚本成功后，用 DSH 的 `plugin_manager` 工具执行 `install_bundle`，把脚本输出的 **`panel` 绝对路径** 作为安装来源并启用组合包 `@local/firecheck-workbench`。已有安装时，核对已启用插件指向这个 `panel`。更新已有安装后，提示用户完全退出 DSH 再打开，使界面和后端一起加载新版。若当前会话缺少安装工具，请切到「创造模式」继续，或通过 DSH「插件 → 添加插件」安装该目录。
 
 ## 使用小X
 
 启用插件后，DeepSeek Harness 启动时进入「小X」。使用右上角「原生 DSH」切回原生界面，再从原生左栏进入「小X」。在图纸整理或设备清单页面选取或拖入本地文件，填写项目名称。图纸整理输出 ZIP 和 CSV。设备清单先预览，选择需要确认的消防系统，再生成原版模板 `.xls`。可在批次记录中恢复查看结果。
 
-首页左下角的「更新」会从本仓库的 `main` 分支拉取最新版，并在安装依赖有变化时自动执行安装脚本。看到「更新已安装」后关闭并重新打开 DSH。遇到本机代码冲突，先保留或处理改动，再点「更新」。历史批次和原件仍从本机工作区读取。
+首页左下角的「更新」会从本仓库的 `main` 分支拉取最新版，并在安装依赖有变化时自动执行安装脚本。看到「更新已安装」后完全退出 DSH 再打开。遇到本机代码冲突，先保留或处理改动，再点「更新」。历史批次和原件仍从本机工作区读取。
+
+如果更新时显示「未知的小X操作」或提示 DSH 仍在使用旧版小X，请切回「原生 DSH」，在 Windows 的「应用」菜单选择「退出」，再重新打开 DSH。若重开后仍提示旧版，请在 DSH 中让它更新当前已注册的 `@local/firecheck-workbench` 插件所指向的 Git 工作区，并核对插件路径为该工作区下的 `panel`。
 
 图纸整理逐张提取 PDF 文字层并进行本地 OCR。需要补读时，小X使用已登录的 DSH 账号或已配置的 DeepSeek API 密钥，仅向 DeepSeek Flash 发送局部截图。无法补读的字段按文件名和同组图纸信息补齐。整理清单记录每张图的命名依据，缓存仅保存已识别的字段。
 

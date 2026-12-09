@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { setTimeout } from 'node:timers/promises';
+import { apply } from '../panel/index.js';
 import { createJob, exportJob, getJob, listHistoricalFiles, workspace } from '../panel/jobs.js';
 
 assert.equal(process.platform, 'win32');
@@ -29,6 +30,17 @@ async function waitFor(kind, id, status) {
 try {
   const descriptor = JSON.parse(await readFile(join(workspace, 'panel', 'runtime.json'), 'utf8'));
   assert.equal(descriptor.workspace, workspace);
+  const registered = new Map();
+  apply({
+    effect: callback => callback(),
+    commands: { register(command) { registered.set(command.name, command.handler); return () => registered.delete(command.name); } },
+  });
+  const request = { agent: { session: { header: { cwd: workspace } } }, rawInput: '{"action":"update-status"}' };
+  for (const name of ['firecheck-update', 'firecheck']) {
+    const response = await registered.get(name)(request);
+    assert.equal(response.kind, 'success', response.text);
+    assert.equal(JSON.parse(response.text).phase, 'idle');
+  }
   const downloads = await exec(python, ['-X', 'utf8', join(workspace, 'processors', 'windows_desktop.py'), 'downloads']);
   assert.ok(isAbsolute(downloads.stdout.trim()));
 

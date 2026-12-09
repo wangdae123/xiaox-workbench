@@ -10,6 +10,7 @@ import {
 export const inject = ['commands'];
 
 const runtimeDescriptor = fileURLToPath(new URL('./runtime.json', import.meta.url));
+const updateOperations = new Set(['update', 'update-status']);
 const fileOperations = new Set(['start', 'retry-drawings', 'export', 'trash-files', 'trash-empty-batch', 'source', 'reveal', 'download']);
 let fileOperationsInFlight = 0;
 const updater = createUpdater(workspace, { isBusy: () => fileOperationsInFlight > 0 || hasActiveJobs() });
@@ -27,6 +28,52 @@ async function syncRuntimeDescriptor() {
   }
 }
 
+async function handleCommand(ctx, { agent, rawInput }, updateOnly = false) {
+  let workingOnFiles = false;
+  try {
+    if (rawInput.length > 500_000) throw Error('请求过长。');
+    const args = rawInput.trim() ? JSON.parse(rawInput) : { action: updateOnly ? 'update-status' : 'list' };
+    if (updateOnly && !updateOperations.has(args.action)) throw Error('未知的小X更新操作。');
+    if (args.action === 'workspace') {
+      return { kind: 'success', text: JSON.stringify({ workspace }) };
+    }
+    const cwd = agent.session.header.cwd;
+    if (!cwd || await realpath(cwd) !== await realpath(workspace)) {
+      throw Error('小X 操作需要从 firecheck 工作区发起。');
+    }
+    if (fileOperations.has(args.action)) {
+      updater.assertReady();
+      workingOnFiles = true;
+      fileOperationsInFlight += 1;
+    }
+    let payload;
+    switch (args.action) {
+      case 'update': payload = updater.start(); break;
+      case 'update-status': payload = updater.status(); break;
+      case 'list': payload = await listJobs(); break;
+      case 'overview': payload = await workbenchOverview(args.tracked); break;
+      case 'files': payload = await listHistoricalFiles(); break;
+      case 'trash-files': payload = await trashHistoricalFiles(args); break;
+      case 'trash-empty-batch': payload = await trashEmptyBatch(args); break;
+      case 'get': payload = await getJob(args.kind, args.id); break;
+      case 'phase': payload = await getPhase(args.kind, args.id); break;
+      case 'sources': payload = await jobSources(args.kind, args.id); break;
+      case 'start': payload = await createJob(args, { allowExternal: true, readVision: createDrawingVision(ctx) }); break;
+      case 'retry-drawings': payload = await retryDrawingJob(args.id, createDrawingVision(ctx)); break;
+      case 'export': payload = await exportJob(args); break;
+      case 'reveal': await openArtifact(args); payload = { opened: true }; break;
+      case 'download': payload = await downloadArtifact(args); break;
+      case 'source': await openSource(args.id, args.index); payload = { opened: true }; break;
+      default: throw Error('未知的小X操作。');
+    }
+    return { kind: 'success', text: JSON.stringify(payload) };
+  } catch (error) {
+    return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
+  } finally {
+    if (workingOnFiles) fileOperationsInFlight -= 1;
+  }
+}
+
 export function apply(ctx) {
   syncRuntimeDescriptor();
   ctx.effect(() => {
@@ -35,52 +82,17 @@ export function apply(ctx) {
       description: '小X批次操作及结果查询',
       input: { hint: '{"action":"list"}' },
       recordInput: false,
-      async handler({ agent, rawInput }) {
-        let workingOnFiles = false;
-        try {
-          if (rawInput.length > 500_000) throw Error('请求过长。');
-          const args = rawInput.trim() ? JSON.parse(rawInput) : { action: 'list' };
-          if (args.action === 'workspace') {
-            return { kind: 'success', text: JSON.stringify({ workspace }) };
-          }
-          const cwd = agent.session.header.cwd;
-          if (!cwd || await realpath(cwd) !== await realpath(workspace)) {
-            throw Error('小X 操作需要从 firecheck 工作区发起。');
-          }
-          if (fileOperations.has(args.action)) {
-            updater.assertReady();
-            workingOnFiles = true;
-            fileOperationsInFlight += 1;
-          }
-          let payload;
-          switch (args.action) {
-            case 'update': payload = updater.start(); break;
-            case 'update-status': payload = updater.status(); break;
-            case 'list': payload = await listJobs(); break;
-            case 'overview': payload = await workbenchOverview(args.tracked); break;
-            case 'files': payload = await listHistoricalFiles(); break;
-            case 'trash-files': payload = await trashHistoricalFiles(args); break;
-            case 'trash-empty-batch': payload = await trashEmptyBatch(args); break;
-            case 'get': payload = await getJob(args.kind, args.id); break;
-            case 'phase': payload = await getPhase(args.kind, args.id); break;
-            case 'sources': payload = await jobSources(args.kind, args.id); break;
-            case 'start': payload = await createJob(args, { allowExternal: true, readVision: createDrawingVision(ctx) }); break;
-            case 'retry-drawings': payload = await retryDrawingJob(args.id, createDrawingVision(ctx)); break;
-            case 'export': payload = await exportJob(args); break;
-            case 'reveal': await openArtifact(args); payload = { opened: true }; break;
-            case 'download': payload = await downloadArtifact(args); break;
-            case 'source': await openSource(args.id, args.index); payload = { opened: true }; break;
-            default: throw Error('未知的小X操作。');
-          }
-          return { kind: 'success', text: JSON.stringify(payload) };
-        } catch (error) {
-          return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
-        } finally {
-          if (workingOnFiles) fileOperationsInFlight -= 1;
-        }
-      },
+      handler: request => handleCommand(ctx, request),
+    });
+    const unregisterUpdate = ctx.commands.register({
+      name: 'firecheck-update',
+      description: '小X更新及状态查询',
+      input: { hint: '{"action":"update-status"}' },
+      recordInput: false,
+      handler: request => handleCommand(ctx, request, true),
     });
     return () => {
+      unregisterUpdate();
       unregister();
       stopJobs();
     };

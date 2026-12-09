@@ -77,7 +77,7 @@ test('updater checks and fast-forwards, preserving unrelated local changes and h
   assert.equal(await readFile(join(checkout, 'local-rule.md'), 'utf8'), 'local edit');
   assert.equal(await readFile(join(checkout, 'batches', '历史文件.txt'), 'utf8'), 'history');
   assert.equal(existsSync(join(checkout, 'installed.txt')), false);
-  assert.throws(() => updater.assertReady(), /重新打开 DSH/u);
+  assert.throws(() => updater.assertReady(), /完全退出 DSH/u);
 });
 
 test('updater leaves conflicting files in place and retries a failed installer after reload', async t => {

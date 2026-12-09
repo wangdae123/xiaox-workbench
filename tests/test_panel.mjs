@@ -264,6 +264,38 @@ test('client resolves a Windows drive and decoded directory name from the script
   assert.equal(invoke.getWorkspace(), 'D:/My Docs/xiaox-workbench');
 });
 
+test('updater uses its own command and handles earlier DSH backends', async () => {
+  const actions = ['update-status', 'update'];
+  for (const version of ['current', 'previous', 'old']) {
+    const commands = [];
+    const status = { phase: 'checking', message: '正在检查 GitHub 更新…' };
+    const { invoke } = await loadClientAndInvoke({
+      scriptUrl: 'file:///D:/xiaox-workbench/panel/client.js',
+      remote: {
+        workspace: { async create() { return { ok: true, value: { workspace: { workspaceId: 'ws', sessionIds: [] } } }; } },
+        session: { async create() { return { ok: true, value: { sessionId: 's' } }; } },
+        commands: {
+          async execute(_id, line) {
+            const name = line.split(' ', 1)[0];
+            commands.push(name);
+            if (name === '/firecheck-update' && version !== 'current') return { ok: true };
+            const result = version === 'old' ? { kind: 'error', text: '未知的小X操作。' }
+              : { kind: 'success', text: JSON.stringify(status) };
+            return { ok: true, value: { result } };
+          },
+        },
+      },
+    });
+    for (const action of actions) {
+      const result = await invoke({ action });
+      assert.equal(result.phase, version === 'old' ? 'restart' : 'checking');
+      if (version === 'old') assert.match(result.message, /完全退出 DSH/u);
+    }
+    const expected = version === 'current' ? ['/firecheck-update'] : ['/firecheck-update', '/firecheck'];
+    assert.deepEqual(commands, [...expected, ...expected]);
+  }
+});
+
 test('client discovers moved workspace via HTTP runtime.json with zero sessions', async () => {
   const movedPath = '/Users/moved/work/firecheck';
   const { invoke, store } = await loadClientAndInvoke({

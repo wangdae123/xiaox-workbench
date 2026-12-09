@@ -640,9 +640,18 @@ window.__ModuleLoader__.load({
         try { return await sessionRequest; }
         catch (error) { sessionRequest = undefined; throw error; }
       }
+      async function execute(sessionId, params, updating) {
+        const input = JSON.stringify(params);
+        if (updating) {
+          const result = unwrap(await ctx.remote.commands.execute(sessionId, `/firecheck-update ${input}`, []));
+          if (result) return result;
+        }
+        return unwrap(await ctx.remote.commands.execute(sessionId, `/firecheck ${input}`, []));
+      }
       const invoke = async params => {
+        const updating = params.action === 'update' || params.action === 'update-status';
         let sessionId = await getSession();
-        let execution = unwrap(await ctx.remote.commands.execute(sessionId, `/firecheck ${JSON.stringify(params)}`, []));
+        let execution = await execute(sessionId, params, updating);
         if (!execution) throw Error('小X命令尚未加载。');
         if (execution.result.kind === 'error' && execution.result.text.includes('firecheck 工作区')) {
           const discovered = await discoverBackendWorkspace(sessionId).catch(() => null);
@@ -651,11 +660,16 @@ window.__ModuleLoader__.load({
             localStorage.setItem(workspaceCacheKey, workspace);
             sessionRequest = undefined;
             sessionId = await getSession();
-            execution = unwrap(await ctx.remote.commands.execute(sessionId, `/firecheck ${JSON.stringify(params)}`, []));
+            execution = await execute(sessionId, params, updating);
             if (!execution) throw Error('小X命令尚未加载。');
           }
         }
-        if (execution.result.kind === 'error') throw Error(execution.result.text);
+        if (execution.result.kind === 'error') {
+          if (updating && /^未知的小X操作。?$/u.test(execution.result.text)) {
+            return { phase: 'restart', message: 'DSH 仍在使用旧版小X。请完全退出 DSH，再重新打开。' };
+          }
+          throw Error(execution.result.text);
+        }
         return JSON.parse(execution.result.text);
       };
       invoke.getWorkspace = () => workspace;
