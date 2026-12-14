@@ -692,6 +692,32 @@ class TitleblockProcessingTests(unittest.TestCase):
         with patch.object(processor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, sheet)):
             self.assertEqual(processor._continuous_pdf_title(path), "")
 
+    def test_fire_design_description_volume_is_preserved_before_splitting(self):
+        from unittest.mock import patch
+
+        name = "教学楼_50_JZ-50_消防设计说明（3号教学楼） 第2版1009KB.pdf"
+        cover = "消 防 设 计 说 明 专 篇\n（3 号教学楼）\n项目名称：学校\n建设单位：学校"
+        original = b"original complete PDF"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            processor.ensure_user_workspace(root)
+            paths = processor.drawing_paths(root)
+            with zipfile.ZipFile(paths["inbox"] / "教学楼_建筑.zip", "w") as archive:
+                archive.writestr(name, original)
+            with patch.object(processor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, cover)), \
+                    patch.object(processor, "_split_pdf_pages") as split:
+                result = processor.process_pending_batch(root, read_titleblocks=True, automatic=True)
+            split.assert_not_called()
+            self.assertEqual((result.organized_count, result.removed_count), (1, 0))
+            with zipfile.ZipFile(result.output_zip) as archive:
+                output, = archive.namelist()
+                self.assertTrue(output.endswith("消防设计说明专篇（3号教学楼） 第2版1009KB.pdf"))
+                self.assertEqual(archive.read(output), original)
+
+        sheet = "首层消防平面图\n参见消防设计说明专篇\n项目名称：学校\n建设单位：学校"
+        with patch.object(processor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, sheet)):
+            self.assertEqual(processor._continuous_pdf_title(Path(name)), "")
+
     def test_full_drawing_folder_preserves_nonnumeric_and_numbered_buildings(self):
         for label in ("门卫", "车间1", "车间2"):
             path = f"项目-{label}～全图/建筑_项目——{label}/第1张.pdf"

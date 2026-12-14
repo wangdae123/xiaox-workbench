@@ -1342,7 +1342,7 @@ def _fallback_discipline_from_title(title: str) -> str:
     title_path = Path(compact)
     if (title_path.stem if title_path.suffix in DRAWING_EXTS else compact) in _GENERAL_SITE_PLAN_TITLES:
         return "建筑"
-    if re.search(r"消防(?:设计)?专篇", compact):
+    if re.search(r"消防(?:设计)?(?:说明)?专篇", compact):
         return "建筑"
     if "平面图" in compact and _floor_code(compact) and not _has_non_architectural_system_word(compact):
         return "建筑"
@@ -2518,7 +2518,7 @@ def _split_pdf_pages(path: Path, destination: Path) -> list[Path]:
 
 
 def _continuous_pdf_title(path: Path) -> str:
-    if not re.search(r"计算书|设计说明书|消防(?:设计)?专篇", path.stem):
+    if not re.search(r"计算书|设计说明书|消防设计说明|消防(?:设计)?专篇", _norm_for_match(path.stem)):
         return ""
     try:
         result = subprocess.run([*reader_command(), "document", str(path)],
@@ -2528,13 +2528,17 @@ def _continuous_pdf_title(path: Path) -> str:
     text = _norm_for_match(result.stdout)
     titles = ("建筑消防设计说明书", "消防设计说明书", "防烟排烟系统计算书", "防排烟计算书", "防烟计算书")
     cover = text[:280]
-    if "消防设计专篇封面" in cover:
-        return "消防设计专篇"
-    if ("工程名称" in cover or "项目名称" in cover) and re.search(r"建设单位|设计单位|设计编号", cover):
-        for line in result.stdout[:280].splitlines():
-            heading = re.fullmatch(r"(?:(建筑)[、,，]?)?消防(?:设计)?专篇", _norm_for_match(line))
-            if heading:
-                return f"{heading[1] or ''}消防设计专篇"
+    lines = [_norm_for_match(line) for line in result.stdout[:280].splitlines() if line.strip()]
+    cover_fields = ("工程名称" in cover or "项目名称" in cover) and re.search(r"建设单位|设计单位|设计编号", cover)
+    for index, line in enumerate(lines):
+        heading = re.fullmatch(r"(?:(建筑)[、,]?)?消防(?:设计)?(说明)?专篇(封面|\([^()]{1,40}\))?", line)
+        if heading is None or (not cover_fields and heading[3] != "封面"):
+            continue
+        title = f"{heading[1] or ''}消防设计{heading[2] or ''}专篇"
+        subtitle = heading[3] or (lines[index + 1] if index + 1 < len(lines) else "")
+        if re.fullmatch(r"\([^()]{1,40}\)", subtitle):
+            title += f"（{subtitle[1:-1]}）"
+        return title
     return next((title for title in titles if title in cover), "")
 
 
