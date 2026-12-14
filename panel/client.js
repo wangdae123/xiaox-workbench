@@ -92,14 +92,19 @@ window.__ModuleLoader__.load({
         description: '核对提取结果，再按原模板生成清单。', output: 'Excel 清单（.xls）',
         formats: 'XLS、XLSX、CSV、DOC、DOCX', accept: '.xls,.xlsx,.csv,.doc,.docx',
       },
+      lookup: {
+        label: '设备与部位查找', nav: '图纸查找', action: '开始查找',
+        description: '按楼层和方位查找设备房、防火窗及气体灭火系统。', output: '可编辑的 Word 现场对照表（.docx）',
+      },
     };
-    const navigation = { home: '首页', drawings: '图纸整理', equipment: '设备清单', history: '批次记录', files: '文件管理' };
+    const navigation = { home: '首页', drawings: '图纸整理', equipment: '设备清单', lookup: '图纸查找', history: '批次记录', files: '文件管理' };
     const statuses = {
       copying: '正在导入', running: '正在处理', exporting: '正在导出', preview: '等待确认',
       completed: '已完成', partial: '部分完成', review: '待复核', failed: '处理失败',
     };
     const active = new Set(['copying', 'running', 'exporting']);
     const equipmentFields = ['系统', '设备名称', '数量', '出厂日期', '型号 / 厂家', '证明文件', '合格证'];
+    const lookupTargets = ['气体灭火系统', '防火窗', '消防水泵房', '排烟风机房', '送风机房', '加压送风机房', '补风机房', '消防电梯机房'];
     const drawingFields = ['判断单体', '判断专业', '整理图名', '整理图号', '命名依据', '原PDF页码', '状态', '说明'];
     const emptyDraft = { files: [], project: null };
     function suggestProject(files, kind) {
@@ -121,6 +126,7 @@ window.__ModuleLoader__.load({
       home: 'M3.5 10 12 3l8.5 7v9a1.5 1.5 0 0 1-1.5 1.5h-4.5v-7h-5v7H5A1.5 1.5 0 0 1 3.5 19Z',
       drawings: 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm3 4h5v8m0-4h3m-8 0v4m7 0h1',
       equipment: 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm-1 5h16M4 14.5h16M10 9v11',
+      lookup: 'M18 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0ZM16 15l5 6M8 10h6m-3-3v6',
       history: 'M4 12a8 8 0 1 1 2.3 5.7M4 12V6m0 6h6m2-5v5l3 2',
       files: 'M3 6a1.5 1.5 0 0 1 1.5-1.5H9l2 2h8.5A1.5 1.5 0 0 1 21 8v10a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18V6Z M3 10h18',
       native: 'M13 5h6v6m0-6-8 8m6 0v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V8a1 1 0 0 1 1-1h5',
@@ -242,6 +248,7 @@ window.__ModuleLoader__.load({
       }
       .fc-welcome-clock-time { font-size:clamp(28px,5.2vw,58px); line-height:1; font-weight:650; letter-spacing:-.035em; }
       .fc-home-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; margin:0 0 30px; }
+      .fc-home-lookup { grid-template-columns:repeat(auto-fit,minmax(min(245px,100%),1fr)); }
       .fc-start {
         display:flex; align-items:center; justify-content:space-between; gap:12px;
         text-align:left; min-width:0; width:100%; min-height:116px;
@@ -277,6 +284,9 @@ window.__ModuleLoader__.load({
       .fc-drop .fc-btn { margin-top:5px; }
       .fc-drop svg { color:var(--fc-accent); }
       .fc-input { display:grid; gap:7px; font-size:13px; font-weight:650; }
+      .fc-targets { display:flex; flex-wrap:wrap; gap:10px 18px; font-size:14px; }
+      .fc-targets label { display:flex; align-items:center; gap:6px; cursor:pointer; }
+      .fc-targets input { accent-color:var(--fc-accent); width:16px; height:16px; }
       .fc input[type=text],.fc select {
         min-width:0; width:100%; border-radius:9px; border:1px solid var(--fc-control-border);
         background:var(--fc-bg); color:inherit; padding:8px 11px; font-size:14px;
@@ -716,10 +726,11 @@ window.__ModuleLoader__.load({
         h('span', { className: 'fc-welcome-clock-time' }, clockTime.format(now)));
     }
 
-    function Home({ navigate, history, pick, busy }) {
+    function Home({ navigate, history, pick, busy, lookupEnabled }) {
       return h(React.Fragment, null,
         h('section', { 'aria-label': '消防资料工具' },
-          h('div', { className: 'fc-home-grid' }, Object.entries(operations).map(([key, item]) => h('button', {
+          h('div', { className: lookupEnabled ? 'fc-home-grid fc-home-lookup' : 'fc-home-grid' },
+            Object.entries(operations).filter(([key]) => key !== 'lookup' || lookupEnabled).map(([key, item]) => h('button', {
             key, className: 'fc-start', type: 'button', 'data-kind': key, onClick: () => navigate(key),
           }, h('div', { className: 'fc-start-head' }, h('span', { className: 'fc-mark' }, icon(key, 23)),
             h('div', null, h('h3', null, item.label), h('p', { className: 'fc-subtle' }, item.description))),
@@ -742,15 +753,16 @@ window.__ModuleLoader__.load({
       });
     }
 
-    function CurrentProject({ job, busy, download, showDetails, focusRef }) {
+    function CurrentProject({ job, busy, download, showDetails, focusRef, kind }) {
       if (!job) {
         return h('section', { className: 'fc-card fc-current', 'aria-label': '当前项目' },
           h('h2', null, '当前项目'),
-          h('p', { className: 'fc-subtle' }, '暂无当前项目。提交文件后，这里会显示进度和下载入口。'));
+          h('p', { className: 'fc-subtle' }, kind === 'lookup' ? '开始查找后，这里会显示进度和下载入口。' : '暂无当前项目。提交文件后，这里会显示进度和下载入口。'));
       }
       const working = active.has(job.status);
       const downloads = downloadButtons(job, busy, download);
-      const message = job.status === 'preview' ? '确认设备分类并生成清单后即可下载。'
+      const message = working && job.progress ? `正在读取 ${job.progress.index} / ${job.progress.total} · ${job.progress.title}`
+        : job.status === 'preview' ? '确认设备分类并生成清单后即可下载。'
         : working ? '结果生成后即可下载。' : '当前没有可下载的文件。';
       return h('section', { className: working ? 'fc-card fc-current fc-current-active' : 'fc-card fc-current',
         ref: focusRef, tabIndex: -1, 'aria-label': '当前项目' },
@@ -992,7 +1004,8 @@ window.__ModuleLoader__.load({
     function Workbench({ invoke, toNative, isOpen, theme, changeTheme }) {
       const [page, setPage] = useState('home');
       const [drafts, setDrafts] = useState({});
-      const [{ history, current, running }, setOverview] = useState({ history: [], current: {}, running: false });
+      const [{ history, current, running, drawingBatches }, setOverview] = useState({ history: [], current: {}, running: false });
+      const lookupEnabled = Array.isArray(drawingBatches);
       const [historyJob, setHistoryJob] = useState(null);
       const [classifications, setClassifications] = useState({});
       const [busy, setBusy] = useState(false);
@@ -1015,6 +1028,9 @@ window.__ModuleLoader__.load({
       const job = operation ? current[page] : historyJob;
       const { project: projectOverride, files } = drafts[page] ?? emptyDraft;
       const project = projectOverride ?? suggestProject(files, page);
+      const { sourceId = '', targets = lookupTargets, extra = '', scope = '' } = drafts.lookup ?? {};
+      const terms = [...targets, extra.trim()].filter(Boolean).join('、');
+      const selectedSource = drawingBatches?.find(entry => entry.id === sourceId);
       const systems = classifications[job?.id] ?? {};
 
       async function refresh() {
@@ -1158,12 +1174,28 @@ window.__ModuleLoader__.load({
 
       function submit(event) {
         event.preventDefault();
+        if (page === 'lookup') {
+          if (busy || running || !selectedSource || !terms.trim()) return;
+          action({ action: 'lookup', sourceId, terms, scope }, async result => {
+            pendingFocus.current = 'current';
+            await applyJob(result);
+          });
+          return;
+        }
         if (busy || running || !project.trim() || !files.length) return;
         action({ action: 'start', kind: page, project, files: files.map(file => file.path) }, async result => {
           pendingFocus.current = 'current';
           updateDraft(result.kind, emptyDraft);
           await applyJob(result);
         });
+      }
+      function prepareLookup(entry) {
+        const values = entry.kind === 'lookup'
+          ? { sourceId: entry.sourceId, targets: entry.terms.filter(word => lookupTargets.includes(word)),
+            extra: entry.terms.filter(word => !lookupTargets.includes(word)).join('、'), scope: entry.scope.join('、') }
+          : { sourceId: entry.id };
+        updateDraft('lookup', values);
+        navigate('lookup');
       }
       function pick(entry) {
         action({ action: 'get', kind: entry.kind, id: entry.id }, result => {
@@ -1184,9 +1216,23 @@ window.__ModuleLoader__.load({
             : `本次处理中有 ${job.vision.failedPages} 张图纸的 DeepSeek Flash 视觉补读失败${job.vision.failureReason ? `（${job.vision.failureReason}）` : ''}，已按本地 OCR 或文件名兜底，请重点核对整理清单。`)
           : null,
         job.counts ? h('div', { className: 'fc-counts' }, Object.entries(job.counts).map(([key, value]) => {
-          const label = { source: '源文件', organized: '已整理', excluded: '剔除', failed: '处理失败', rows: '设备条目', quantity: '缺数量', date: '缺出厂日期', proof: '缺证明编号', certificate: '缺合格证' }[key];
+          const label = { source: '源文件', organized: '已整理', excluded: '剔除', failed: '处理失败', rows: '设备条目', quantity: '缺数量', date: '缺出厂日期', proof: '缺证明编号', certificate: '缺合格证',
+            sheets: '查阅图纸', pages: '读取页数', hits: '现场记录', unchecked: '需人工查阅' }[key];
           return h('span', { key }, `${label} ${value}`);
         })) : null,
+        lookupEnabled && job.kind === 'drawings' && ['completed', 'partial'].includes(job.status) && job.artifacts?.some(path => path.endsWith('.zip'))
+          ? h('div', null, button('查找设备与部位', () => prepareLookup(job), { disabled: busy })) : null,
+        job.kind === 'lookup' ? h(React.Fragment, null,
+          h('p', { className: 'fc-subtle' }, `查找「${job.terms.join('、')}」 · ${job.scope.join('、') || '全部已整理图纸'}`),
+          job.sourcePartial ? h('p', { className: 'fc-warn' }, '来源批次仅部分完成，本次仅查阅已整理的图纸。') : null,
+          job.progress ? h('p', { role: 'status' }, `正在读取 ${job.progress.index} / ${job.progress.total} · ${job.progress.title}`) : null,
+          job.matches?.length ? h('div', null,
+            h('p', { className: 'fc-subtle' }, `预览前 ${job.matches.length} 条记录。未确认北向时按图面上下左右定位。`),
+            table(['查找对象', '现场位置', '方位依据', '单体', '图号', '图名', '识别文字', '页码', '图纸'], job.matches.map((row, index) => [
+              row.term, row.location, row.direction || row.hint, row.building, [row.code, ...(row.related ?? [])].filter(Boolean).join('、'), row.title, row.evidence, row.page,
+              button('查看 PDF', () => action({ action: 'source', kind: 'lookup', id: job.id, index }, () => {}), { disabled: busy }),
+            ]))) : job.counts ? h('p', { className: 'fc-subtle' }, '本次未找到可列出的现场位置。请结合原图复核图形和编号。') : null,
+          job.counts?.unchecked ? h('p', { className: 'fc-warn' }, '有图纸未能完整读取，详情见 Word 的「需人工查阅的图纸」。') : null) : null,
         job.status === 'preview' && job.unknown?.length ? h('div', { className: 'fc-review' }, h('h3', null, '确认消防系统'),
           job.unknown.map(row => h('label', { key: row.id }, h('span', null, row.name, h('small', { className: 'fc-subtle' }, row.model ? ` · ${row.model}` : ''),
             h('br'), h('small', { className: 'fc-subtle' }, [row.source, row.system_hint].filter(Boolean).join(' · '))),
@@ -1210,7 +1256,8 @@ window.__ModuleLoader__.load({
         h('div', { className: 'fc-outputs fc-actions' },
           job.status === 'preview' ? button('生成原版 .xls', () => action({ action: 'export', id: job.id, systems }, applyJob), { primary: true, disabled: busy || running || !canExport }) : null,
           job.kind === 'drawings' && job.status === 'review' ? button('重新整理', () => action({ action: 'retry-drawings', id: job.id }, applyJob), { disabled: busy || running }) : null,
-          ['failed', 'partial'].includes(job.status) ? button('带入原件重试', () => action({ action: 'sources', id: job.id, kind: job.kind }, sources => {
+          job.kind === 'lookup' && !active.has(job.status) ? button('沿用查找条件', () => prepareLookup(job), { disabled: busy }) : null,
+          job.kind !== 'lookup' && ['failed', 'partial'].includes(job.status) ? button('带入原件重试', () => action({ action: 'sources', id: job.id, kind: job.kind }, sources => {
             if (drafts[job.kind]?.files.length) throw Error('此页面有尚未提交的文件。请先处理这些文件，再带入本批原件。');
             updateDraft(job.kind, { project: job.project, files: sources }); navigate(job.kind);
           }), { disabled: busy }) : null,
@@ -1218,7 +1265,29 @@ window.__ModuleLoader__.load({
           ...(!active.has(job.status) ? job.artifacts ?? [] : []).map(artifact => button(artifact.split('/').at(-1), () => action({ action: 'reveal', kind: job.kind, id: job.id, artifact }, () => {}), { key: artifact, title: '在文件管理器中显示', disabled: busy })),
           button('打开批次文件夹', () => action({ action: 'reveal', kind: job.kind, id: job.id }, () => {}), { disabled: busy }))));
 
-      const form = operation && h('section', { className: 'fc-card', 'aria-label': '新建批次' },
+      const form = page === 'lookup' && lookupEnabled ? h('section', { className: 'fc-card', 'aria-label': '从已整理图纸查找' },
+        h('form', { className: 'fc-body', onSubmit: submit },
+          h('label', { className: 'fc-input' }, '已整理的图纸批次',
+            h('select', { value: selectedSource?.id || '', disabled: busy, onChange: event => updateDraft(page, { sourceId: event.target.value }) },
+              h('option', { value: '' }, drawingBatches.length ? '选择项目和整理时间' : '暂无已整理的图纸'),
+              drawingBatches.map(entry => h('option', { key: entry.id, value: entry.id },
+                `${entry.project} · ${dateTime.format(new Date(entry.createdAt))} · ${statuses[entry.status]}`)))),
+          !drawingBatches.length ? h('div', null, button('去整理图纸', () => navigate('drawings'))) : null,
+          selectedSource?.status === 'partial' ? h('p', { className: 'fc-warn' }, '这批图纸仅部分完成，本次只查找已整理的文件。') : null,
+          h('div', { className: 'fc-input' }, '查找对象',
+            h('div', { className: 'fc-targets', role: 'group', 'aria-label': '查找对象' }, lookupTargets.map(name =>
+              h('label', { key: name }, h('input', { type: 'checkbox', disabled: busy, checked: targets.includes(name),
+                onChange: event => updateDraft(page, { targets: event.target.checked ? [...targets, name] : targets.filter(t => t !== name) }) }), name)))),
+          h('label', { className: 'fc-input' }, '补充查找词（选填）',
+            h('input', { type: 'text', value: extra, maxLength: 940, disabled: busy,
+              placeholder: '可补充项目特有的设备名称或编号', onChange: event => updateDraft(page, { extra: event.target.value }) })),
+          h('label', { className: 'fc-input' }, '图纸范围（选填）',
+            h('input', { type: 'text', value: scope, maxLength: 1000, disabled: busy,
+              placeholder: '填写单体、专业、图名或图号，留空自动选图', onChange: event => updateDraft(page, { scope: event.target.value }) })),
+          h('p', { className: 'fc-subtle' }, '气体灭火查消防或消火栓平面图，同一房间只列一次。防火窗先核对门窗表或大样图。设备机房查建筑平面图，消防电梯机房重点查顶层、屋面和天面。多个筛选词用顿号分隔。'),
+          h('div', { className: 'fc-actions' }, running ? h('p', { className: 'fc-subtle' }, '有批次正在处理') : null,
+            button(operation.action, undefined, { type: 'submit', primary: true, disabled: busy || running || !selectedSource || !terms.trim() }))))
+        : operation && h('section', { className: 'fc-card', 'aria-label': '新建批次' },
         h('form', { className: 'fc-body', onSubmit: submit },
           h('div', { className: 'fc-drop', 'data-active': drag,
             onDragOver: event => { event.preventDefault(); if (!busy) setDrag(true); },
@@ -1238,7 +1307,8 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'fc' },
         h('aside', { className: 'fc-aside' }, h('div', { className: 'fc-chrome', 'data-window-drag': true, 'aria-hidden': true }),
           h('div', { className: 'fc-brand' }, h('span', { className: 'fc-mark' }, icon('brand', 23)), h('strong', null, '小X')),
-          h('nav', { className: 'fc-nav', 'aria-label': '小X 导航' }, Object.entries(navigation).map(([key, label]) => h('button', {
+          h('nav', { className: 'fc-nav', 'aria-label': '小X 导航' },
+            Object.entries(navigation).filter(([key]) => key !== 'lookup' || lookupEnabled).map(([key, label]) => h('button', {
             key, type: 'button', 'aria-current': page === key ? 'page' : undefined, disabled: deletingFiles, onClick: () => navigate(key),
           }, icon(key, 18), label))),
           page === 'home' ? h(WorkbenchUpdate, { invoke, isOpen, disabled: busy || running || deletingFiles || workspaceMissing }) : null),
@@ -1266,13 +1336,13 @@ window.__ModuleLoader__.load({
                 window.__DSH_HOST_PATHS__?.pathFor ? button('选取目录内文件', () => workspaceFileInput.current?.click(), { disabled: busy }) : null,
                 button('连接工作区', () => applyWorkspacePath(workspaceDraft), { primary: true, disabled: busy || !workspaceDraft.trim() }))) : null,
             notice ? h('p', { className: 'fc-notice', role: 'status' }, notice) : null,
-            page === 'home' ? h(Home, { navigate, history, pick, busy }) : null,
+            page === 'home' ? h(Home, { navigate, history, pick, busy, lookupEnabled }) : null,
             page === 'history' ? h(React.Fragment, null,
               h('div', { className: 'fc-section-head' }, h('p', { className: 'fc-subtle' }, history.length === 40 ? '显示最近 40 批。' : '选择批次查看进度和成品。'),
                 button('刷新', () => refresh().catch(reason => setError(reason.message)), { disabled: busy })),
               h(BatchList, { items: history, selected: job?.id, pick, busy }), results) : null,
             page === 'files' ? h(FileManagement, { invoke, onChanged: filesChanged, lockNavigation: setDeletingFiles, running }) : null,
-            operation ? h(CurrentProject, { job, busy, download, showDetails: () => resultRef.current?.focus(), focusRef: currentRef }) : null,
+            operation ? h(CurrentProject, { job, kind: page, busy, download, showDetails: () => resultRef.current?.focus(), focusRef: currentRef }) : null,
             form,
             operation ? results : null))));
     }

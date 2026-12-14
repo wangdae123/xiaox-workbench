@@ -28,7 +28,8 @@ function needsInstaller(paths) {
   return paths.some(path =>
     path === 'requirements.txt' || path === `scripts/${installerName}`
     || path.startsWith('processors/poi/')
-    || path === (windows ? 'requirements-windows.txt' : 'processors/titleblock_reader.swift'));
+    || path === (windows ? 'requirements-windows.txt' : 'requirements-macos.txt')
+    || (!windows && path === 'processors/titleblock_reader.swift'));
 }
 
 function report(error, message) {

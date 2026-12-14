@@ -5,9 +5,25 @@ import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
 import { createDrawingVision } from '../panel/drawing-vision.js';
-import { isEmptyBatch } from '../panel/jobs.js';
+import { createJob, createLookup, isEmptyBatch, jobSources, workbenchOverview } from '../panel/jobs.js';
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4nGP4z8BQDwAEgAF/QualzQAAAABJRU5ErkJggg==';
+
+test('drawing lookup requires targets and a managed source batch rather than arbitrary paths', async () => {
+  const sourceId = '00000000-0000-0000-0000-000000000000';
+  await assert.rejects(createJob({ kind: 'lookup', project: '测试', files: ['example.pdf'] }), /业务类型/);
+  const overview = await workbenchOverview();
+  if (process.platform !== 'darwin') {
+    assert.equal(overview.drawingBatches, undefined);
+    assert.equal(Object.hasOwn(overview.current, 'lookup'), false);
+    await assert.rejects(createLookup({ sourceId, terms: '消防电梯机房' }), /仅适用于 Mac/u);
+    return;
+  }
+  assert.ok(Array.isArray(overview.drawingBatches));
+  await assert.rejects(createLookup({ sourceId: '../other', terms: '防火窗' }), /找不到/);
+  await assert.rejects(createLookup({ sourceId, terms: ' ，、' }), /请填写/);
+  await assert.rejects(jobSources('lookup', sourceId), /图纸整理批次/);
+});
 
 function mockCtx(tokenFn) {
   return {
@@ -261,6 +277,38 @@ async function loadClientAndInvoke({ scriptUrl, hasCurrentScript = true, fetchIm
     return workbench.type({ ...workbench.props, invoke });
   } };
 }
+
+test('only the Mac overview enables lookup and preselects the fire elevator room', async () => {
+  const { renderWorkbench } = await loadClientAndInvoke({ scriptUrl: 'file:///tmp/work/panel/client.js', remote: {} });
+  function find(node, pred) {
+    if (node && pred(node)) return node;
+    for (const child of (Array.isArray(node) ? node : node?.children ?? [])) {
+      const match = find(child, pred);
+      if (match) return match;
+    }
+  }
+  const overview = { history: [], current: {}, running: false };
+  const render = () => renderWorkbench(async () => overview);
+  const button = text => find(render(), node => node.type === 'button' && node.children.includes(text));
+  const refresh = async () => {
+    button('批次记录').props.onClick();
+    await button('刷新').props.onClick();
+    button('首页').props.onClick();
+  };
+  const homeLookup = () => {
+    const home = find(render(), node => node.type?.name === 'Home');
+    return find(home.type(home.props), node => node.props?.['data-kind'] === 'lookup');
+  };
+  await refresh();
+  assert.equal(button('图纸查找'), undefined);
+  assert.equal(homeLookup(), undefined);
+  overview.drawingBatches = [];
+  await refresh();
+  assert.ok(homeLookup());
+  button('图纸查找').props.onClick();
+  const option = find(render(), node => node.type === 'label' && node.children.includes('消防电梯机房'));
+  assert.equal(option.children[0].props.checked, true);
+});
 
 test('the next drawing batch uses its own project instead of the submitted draft name', async () => {
   const { renderWorkbench } = await loadClientAndInvoke({

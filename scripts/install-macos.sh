@@ -31,7 +31,7 @@ fi
 echo '正在准备小X的 Python 环境…'
 python3.12 -m venv .venv
 python="$root/.venv/bin/python"
-"$python" -m pip --disable-pip-version-check install -r requirements.txt
+"$python" -m pip --disable-pip-version-check install -r requirements-macos.txt
 
 echo '正在准备图纸识别和设备清单导出…'
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/xiaox-install.XXXXXX")"

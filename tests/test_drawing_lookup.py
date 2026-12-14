@@ -1,0 +1,331 @@
+import csv
+import io
+import json
+import sys
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import patch
+
+if sys.platform == "win32":
+    raise unittest.SkipTest("图纸查找仅在 Mac 版提供")
+
+from docx import Document
+from PIL import Image, ImageDraw
+
+import drawing_lookup as lookup
+from drawing_geometry import Plan, plan_geometry
+from lookup_rules import FIRE_LIFT, GAS, PUMP, WINDOW, combine_plans, consolidate, sheet_terms, window_schedule
+from workbench import run
+
+
+def line(text, x=.22, y=.64, width=.1, height=.02):
+    return dict(text=text, x=x, y=y, width=width, height=height)
+
+
+class DrawingLookupTest(unittest.TestCase):
+    def test_aliases_and_false_positives(self):
+        cases = {
+            "气体灭火系统": ["柜式七氟丙烷灭火装置", "氣體滅火系統", "IG-541", "七氣丙院灭火装置"],
+            "防火窗": ["乙级防火窗", "FHC-1521", "防火玻璃窗", "FC-1215", "GFC1518", "ＦＣ乙-１２１５"],
+            "消防水泵房": ["消防 水泵房", "消防水池及泵房", "消防泵房"],
+            "排烟风机房": ["排烟机房", "排烟风机房", "排风兼排烟机房"],
+            "送风机房": ["送风机房", "送风机室"],
+            "加压送风机房": ["加压送风机房", "正压送风机房", "加压风机房"],
+            "补风机房": ["补风机房", "补风间"],
+            FIRE_LIFT: ["消防电梯机房", "消防梯机房", "消防電梯機房", "消防电梯（兼客梯）机房", "消梯机房"],
+        }
+        for target, examples in cases.items():
+            for text in examples:
+                with self.subTest(label=text):
+                    hits = lookup.page_hits({"ocr": [line(text)]}, list(cases))
+                    self.assertEqual([item["term"] for item in hits], [target])
+        for text in ["生活水泵房", "泵房控制室", "排烟风机", "排烟窗", "排风机房", "电梯机房", "防火门", "送风口",
+                     "消防电梯", "消防电梯前室", "消防电梯井", "非消防电梯机房", "普通电梯机房", "SPFCTAL.TY", "FCU-01"]:
+            self.assertEqual(lookup.page_hits({"text": [line(text)]}, list(cases)), [])
+
+    def test_notes_and_window_codes(self):
+        for title, evidence in [("门窗表", "甲级防火窗"), ("首层平面图", "未设防火窗"),
+                                ("通风平面图", "气体灭火后开启"), ("系统图", "消防水泵房")]:
+            match, = lookup.page_hits({"text": [line(evidence)]}, list(lookup.PATTERNS), title)
+            self.assertEqual(match["hint"], "说明或图表")
+        window, = lookup.page_hits({"text": [line("FHC1215")]}, ["防火窗"])
+        self.assertEqual(window["hint"], "图面标注")
+
+    def test_vision_misread_lift_glyph_still_requires_fire_and_machine_room(self):
+        for glyph in ["棉", "様"]:
+            word = "电" + glyph
+            page = {"ocr": [line("消防" + word + "机房", .1), line(word + "机房", .4),
+                            line("消防" + word + "前室", .7)]}
+            matched, = lookup.page_hits(page, [FIRE_LIFT])
+            self.assertAlmostEqual(matched["box"][0], .1)
+            self.assertFalse(lookup.page_hits({"text": page["ocr"]}, [FIRE_LIFT]))
+            stacked = {"ocr": [line("消防", .2, .5), line(word + "机房", .2, .47)]}
+            self.assertEqual(lookup.page_hits(stacked, [FIRE_LIFT])[0]["term"], FIRE_LIFT)
+
+    def test_stacked_room_labels_are_joined_only_when_aligned(self):
+        parts = [line("消防", .20, .5), line("水泵房", .2, .47),
+                 line("排烟", .8, .5), line("风机房", .65, .47)]
+        result, = lookup.page_hits({"ocr": parts}, list(lookup.PATTERNS))
+        self.assertEqual(result["term"], "消防水泵房")
+        self.assertAlmostEqual(result["box"][3], .05)
+        parts = [line("加压", .20, .5), line("送风机房", .2, .47)]
+        result, = lookup.page_hits({"ocr": parts}, list(lookup.PATTERNS))
+        self.assertEqual(result["term"], "加压送风机房")
+        for first, second in [("消防", "电梯机房"), ("消防电梯", "机房")]:
+            page = {"ocr": [line(first, .7, .81), line(second, .7, .78)]}
+            entry, = consolidate(lookup.page_hits(page, [FIRE_LIFT]), page, {"floor": "天面"}, Plan())
+            self.assertEqual(entry["location"], "天面右上")
+            self.assertEqual(entry["evidence"], FIRE_LIFT)
+
+    def test_overlap_is_local_to_one_position_and_one_target(self):
+        page = {"text": [line("消防泵房")],
+                "ocr": [line("消防泵房", .221), line("消防泵房", .5), line("消防泵房", .502)]}
+        hits = lookup.page_hits(page, ["消防水泵房"])
+        self.assertEqual([row["method"] for row in hits], ["文字层", "OCR"])
+        entries = consolidate(hits, page, {"floor": "负一层"}, Plan(north=0))
+        self.assertEqual(entries[0]["location"], "负1层西北侧")
+        self.assertEqual(lookup.floor_label("负一层消防平面图"), "负一层")
+        self.assertEqual(lookup.floor_label("三～十二层平面图 第2版"), "三～十二层")
+
+    def test_only_consult_applicable_plans(self):
+        cases = [
+            ("给排水", "负一层消火栓平面图", [GAS]),
+            ("给排水", "首层消防平面图", [GAS]),
+            ("给排水", "消防水泵房大样图", []),
+            ("暖通", "屋面通风平面图", []),
+            ("电气", "消防报警平面图", []),
+            ("建筑", "总平面图", []),
+            ("建筑", "首层平面图", [WINDOW, PUMP, "排烟风机房", "送风机房", "加压送风机房", "补风机房"]),
+            ("装修", "二层平面布置图", [WINDOW]),
+        ]
+        for discipline, title, expected in cases:
+            with self.subTest(title=title):
+                sheet = {"discipline": discipline, "title": title}
+                self.assertEqual(sheet_terms(sheet, list(lookup.PATTERNS)), expected)
+
+    def test_fire_lift_roof_and_highest_plan_per_building_before_scope(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "清单.csv"
+            with path.open("w", encoding="utf-8-sig", newline="") as handle:
+                writer = csv.writer(handle)
+                writer.writerow(["状态", "输出相对路径", "判断单体", "判断专业", "整理图名"])
+                for building, titles in [
+                    ("A", ["首层", "二层", "六层", "屋面层", "屋顶", "机房层"]),
+                    ("B", ["六层", "八至十二层", "天面"]),
+                    ("C", ["负一层", "顶层"]),
+                ]:
+                    for floor in titles:
+                        writer.writerow(["已整理", building + floor + ".pdf", building, "建筑", floor + "平面图"])
+                writer.writerow(["已整理", "电气.pdf", "A", "电气", "二十层及天面平面图"])
+                writer.writerow(["已整理", "详图.pdf", "A", "建筑", "天面消防电梯机房详图"])
+                writer.writerow(["已剔除", "旧版.pdf", "A", "建筑", "七层平面图"])
+            rows = lookup.selected_rows(path, [], [FIRE_LIFT])
+            self.assertEqual([(s["building"], s["floor"]) for s, _, _ in rows],
+                             [("A", "六层"), ("A", "屋面层"), ("A", "屋顶"), ("A", "机房层"),
+                              ("B", "八至十二层"), ("B", "天面"), ("C", "顶层")])
+            self.assertFalse(lookup.selected_rows(path, ["A二层.pdf"], [FIRE_LIFT]))
+            filtered = lookup.selected_rows(path, ["A二层.pdf"], [FIRE_LIFT, PUMP])
+            self.assertEqual(filtered[0][2], [PUMP])
+
+    def test_fire_lift_word_skips_generic_lifts_and_prioritizes_top_floor(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            config, state = self.make_fixture(job)
+            state.update(terms=[FIRE_LIFT])
+            manifest = Path(config["manifest"])
+            lines = manifest.read_text(encoding="utf-8-sig").splitlines()
+            manifest.write_text("\n".join(lines[:3]), encoding="utf-8-sig")
+            page = {"ocr": [line("消防电梯机房", .13, .82), line("消防电梯前室", .42),
+                            line("电梯机房", .52), line("详见消防电梯机房", .71), line("北↑")]}
+            with patch.object(lookup, "read_pages", return_value=[page]) as reader:
+                result = lookup.lookup(job, state, config, lambda _: None)
+            reader.assert_called_once()
+            self.assertEqual(result["counts"]["hits"], 1)
+            doc = Document(job / result["artifacts"][0])
+            self.assertEqual(len(doc.inline_shapes), 1)
+            self.assertIn("二层西北侧", doc.tables[0].cell(1, 0).text)
+            self.assertIn(FIRE_LIFT, doc.tables[0].cell(1, 0).text)
+
+    def test_one_record_per_room_even_with_repeated_room_names(self):
+        page = {"ocr": [line("配电房", .72, .2, .04), line("配电房", .87, .22, .04),
+                        line("七氟丙烷气瓶", .70, .23, .03), line("七氟丙烷气瓶", .76, .19, .03),
+                        line("柜式七氟丙烷", .89, .19, .03), line("气体灭火后开启", .40, .60, .08)]}
+        hits = lookup.page_hits(page, [GAS])
+        rooms = consolidate(hits, page, {"floor": "首层"}, Plan())
+        self.assertEqual([r["location"] for r in rooms], ["首层右下配电房"] * 2)
+        self.assertEqual([len(r["marks"]) for r in rooms], [2, 1])
+        self.assertTrue(all(r["direction"] == "图面" for r in rooms))
+        rotated = consolidate(hits, page, {"floor": "首层"}, Plan(1400, 1000, 39))
+        self.assertEqual(rotated[0]["location"], "首层东侧配电房")
+        self.assertEqual(rotated[0]["direction"], "指北针")
+        uncertain, = consolidate(hits[:1], {}, {"floor": "二层"}, Plan())
+        self.assertIn("房名待核", uncertain["location"])
+
+    def test_two_plans_of_same_room_keep_one_row_and_both_references(self):
+        page = {"text": [line("综合电房", .11, .52, .05), line("七氟丙烷", .13, .48, .04)]}
+        entry, = consolidate(lookup.page_hits(page, [GAS]), page, {"floor": "首层"}, Plan(north=0))
+        pairs = [({**entry, "code": code, "member": code + ".pdf", "building": building, "floor": floor}, None)
+                 for code, building, floor in [("S1", "A", "首层"), ("X1", "A", "一层"),
+                                               ("S2", "A", "二层"), ("S3", "B", "首层")]]
+        results = combine_plans(pairs)
+        self.assertEqual(len(results), 3)
+        self.assertEqual(results[0][0]["location"], "首层西侧综合电房")
+        self.assertEqual(results[0][0]["related"], ["X1"])
+
+    def test_contiguous_windows_and_separate_locations(self):
+        page = {"text": [line("FC1215", x, .1, .012, .005) for x in (.08, .12, .1, .24)]}
+        hits = lookup.page_hits(page, [WINDOW])
+        first, second = consolidate(hits, page, {"floor": "首层"}, Plan())
+        self.assertEqual([len(first["marks"]), len(second["marks"])], [3, 1])
+        def pair(building, floor, number, entry=first):
+            return ({**entry, "building": building, "floor": floor, "member": str(number), "code": str(number)}, None)
+        grouped = combine_plans([pair("A", "首层", 1), pair("A", "二层", 2), pair("A", "四层", 4),
+                                 pair("B", "二层", 5), pair("A", "二层", 6, second)])
+        self.assertEqual(len(grouped), 4)
+        self.assertEqual(grouped[0][0]["location"], "首层至二层左下")
+        self.assertEqual(grouped[0][0]["related"], ["2"])
+
+    def test_window_table_distinguishes_codes_from_notes(self):
+        notes = [line("18.自闭式甲级防火窗装启闭装置。"), line("若设置防火窗应符合规范"), line("普通百叶窗")]
+        self.assertEqual(window_schedule({"ocr": notes}), (False, set()))
+        self.assertEqual(window_schedule({"text": [line("FC-1521")]}), (True, {"fc1521"}))
+        page = {"text": [line("C1515", .16, .22), line("乙级防火窗", .27, .22), line("C1520", .16, .18)]}
+        self.assertEqual(window_schedule(page), (True, {"c1515"}))
+
+    def make_fixture(self, folder):
+        fields = ["状态", "输出相对路径", "判断单体", "判断专业", "整理图名", "整理图号", "原PDF页码"]
+        with (folder / "清单.csv").open("w", encoding="utf-8-sig", newline="") as handle:
+            writer = csv.writer(handle)
+            writer.writerow(fields)
+            for i, member in enumerate(["建筑/首层.pdf", "建筑/二层.pdf", "建筑/三层.dwg", "建筑/缺失.pdf"]):
+                writer.writerow(["已整理", member, "1号楼", member[:2], member[3:5] + "平面图", f"J-{i+1}", ""])
+            writer.writerow(["已剔除", "建筑/目录.pdf", "", "", "目录", "", ""])
+        first = Image.new("RGB", (800, 500), "white")
+        ImageDraw.Draw(first).rectangle((176, 170, 255, 180), fill="black")
+        stream = io.BytesIO()
+        first.save(stream, format="PDF", save_all=True, append_images=[Image.new("RGB", (800, 500), "white")])
+        archives = []
+        for name, member in (("分包一.zip", "建筑/首层.pdf"), ("分包二.zip", "建筑/二层.pdf")):
+            archives.append(str(folder / name))
+            with zipfile.ZipFile(folder / name, "w") as archive:
+                archive.writestr(member, stream.getvalue())
+        state = {"kind": "lookup", "status": "running", "project": "测试", "scope": [], "terms": list(lookup.PATTERNS)}
+        (folder / "job.json").write_text(json.dumps(state))
+        return {"manifest": str(folder / "清单.csv"), "archives": archives}, state
+
+    def test_north_requires_consistent_directions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            config, _ = self.make_fixture(folder)
+            with zipfile.ZipFile(config["archives"][0]) as archive:
+                path = Path(archive.extract("建筑/首层.pdf", folder))
+            self.assertEqual(plan_geometry(path, 1, {"ocr": [line("北 ↗")]}).north, 45)
+            plan = plan_geometry(path, 1, {"ocr": [line("北↑"), line("指北针→")]})
+            self.assertIsNone(plan.north)
+            self.assertEqual(plan.sector([.78, .2, .03, .02]), "右下")
+
+    def test_window_tables_control_only_their_own_building_even_with_floor_filter(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            config, state = self.make_fixture(job)
+            state.update(terms=[WINDOW], scope=["首层"])
+            with zipfile.ZipFile(config["archives"][0]) as archive:
+                pdf = archive.read("建筑/首层.pdf")
+            drawings = [(building, "建筑", "首层平面图") for building in "ABCDE"]
+            drawings += [("A", "建筑", "门窗表"), ("B", "装修", "门窗表"), ("D", "建筑", "门窗大样图"),
+                         ("E", "建筑", "门窗表")]
+            with Path(config["manifest"]).open("w", encoding="utf-8-sig", newline="") as handle, \
+                    zipfile.ZipFile(config["archives"][0], "w") as archive:
+                writer = csv.writer(handle)
+                writer.writerow(["状态", "输出相对路径", "判断单体", "判断专业", "整理图名"])
+                for building, discipline, title in drawings:
+                    member = building + title + ".pdf"
+                    writer.writerow(["已整理", member, building, discipline, title])
+                    archive.writestr(member, pdf)
+            pages = [
+                [{"ocr": [line("普通窗"), line("18.自闭式甲级防火窗装启闭装置。")]}],
+                [{"ocr": [line("乙级防火窗 C1515")]}],
+                [{"ocr": [line("普通窗")]}],
+                [{"ocr": [line("普通窗")], "incomplete": True}],
+                [{"ocr": [line("C1515")]}],
+                [{"ocr": [line("FC-1122"), line("C1515", .7)]}],
+                [{"ocr": [line("防火窗")]}],
+                [{"ocr": [line("FC1122")]}],
+            ]
+            progress = []
+            with patch.object(lookup, "read_pages", side_effect=pages):
+                result = lookup.lookup(job, state, config, progress.append)
+            self.assertEqual([p["title"] for p in progress[:4]], [d[2] for d in drawings[5:]])
+            self.assertEqual(result["counts"], {"sheets": 8, "pages": 8, "hits": 4, "unchecked": 1})
+            self.assertEqual([m["building"] for m in result["matches"]], list("BCDE"))
+            self.assertEqual([m["evidence"] for m in result["matches"]], ["C1515", "FC-1122", "防火窗", "FC1122"])
+            self.assertEqual(len(Document(job / result["artifacts"][0]).inline_shapes), 4)
+
+    def test_negative_table_suppresses_window_but_keeps_room_on_same_page(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            config, state = self.make_fixture(job)
+            state.update(terms=[WINDOW, PUMP], scope=["首层"])
+            with Path(config["manifest"]).open("a", newline="", encoding="utf-8") as handle:
+                csv.writer(handle).writerow(["已整理", "装修/窗表.pdf", "1号楼", "装修", "门窗表", "Z-1", ""])
+            with zipfile.ZipFile(config["archives"][0], "a") as archive:
+                archive.writestr("装修/窗表.pdf", archive.read("建筑/首层.pdf"))
+            pages = [[{"text": [line("普通窗 C1234")]}],
+                     [{"ocr": [line("FC1212"), line("消防泵房", .7)]}]]
+            with patch.object(lookup, "read_pages", side_effect=pages):
+                result = lookup.lookup(job, state, config, lambda _: None)
+            self.assertEqual([m["term"] for m in result["matches"]], [PUMP])
+            document = Document(job / result["artifacts"][0])
+            self.assertNotIn(WINDOW, "".join(p.text for p in document.paragraphs))
+
+    def test_word_with_real_crops_multiple_zips_and_pages(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory).resolve()
+            config, _ = self.make_fixture(job)
+            pages = [[{"ocr": [line("消防泵房")]}, {"ocr": []}],
+                     [{"ocr": [line("气体灭火后开启"), line("详见消防泵房")]}, {"text": [line("排烟机房")], "ocr": []}]]
+            with patch.object(lookup, "read_pages", side_effect=pages):
+                run(job, "process", config)
+            result = json.loads((job / "job.json").read_text())
+            self.assertEqual(result["status"], "partial", result)
+            self.assertEqual(result["counts"], {"sheets": 4, "pages": 4, "hits": 2, "unchecked": 3})
+            self.assertEqual(result["matches"][-1]["page"], 2)
+            self.assertEqual(len(result["artifacts"]), 1)
+            document = Document(job / result["artifacts"][0])
+            self.assertEqual(len(document.inline_shapes), 2)
+            self.assertIn("现场位置", [p.text for p in document.paragraphs])
+            self.assertNotIn("说明及图表中的提及", [p.text for p in document.paragraphs])
+            self.assertIn("消防水泵房", document.tables[0].cell(1, 0).text)
+            self.assertIn("首层左侧", document.tables[0].cell(1, 0).text)
+            drawing = document.inline_shapes[0]._inline.graphic.graphicData.pic.blipFill.blip
+            with Image.open(io.BytesIO(document.part.related_parts[drawing.embed].blob)) as image:
+                self.assertEqual(image.getpixel((image.width // 2, image.height // 2)), (0, 0, 0))
+                self.assertIn((211, 33, 45), image.get_flattened_data())
+            preview = lookup.preview_match(job, 0, job / "分包一.zip")
+            self.assertTrue(preview.read_bytes().startswith(b"%PDF"))
+            with self.assertRaises(ValueError):
+                lookup.preview_match(job, -1, job / "分包一.zip")
+
+    def test_scope_and_no_hits(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            config, state = self.make_fixture(job)
+            state["scope"] = ["首层"]
+            with patch.object(lookup, "read_pages", return_value=[{"ocr": [line("生活水泵房")]}]) as reader:
+                result = lookup.lookup(job, state, config, lambda _: None)
+                reader.assert_called_once()
+            self.assertEqual(result["status"], "completed")
+            self.assertEqual(result["matches"], [])
+            self.assertEqual(result["counts"]["sheets"], 1)
+            doc = Document(job / result["artifacts"][0])
+            self.assertTrue(any("未找到" in p.text and "消防水泵房" in p.text for p in doc.paragraphs))
+            self.assertFalse(doc.inline_shapes)
+            state["scope"] = ["不存在的单体"]
+            with self.assertRaisesRegex(ValueError, "没有已整理"):
+                lookup.lookup(job, state, config, lambda _: None)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -9,8 +9,10 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 
 export const workspace = resolve(fileURLToPath(new URL('../', import.meta.url)));
+const lookupEnabled = process.platform === 'darwin';
 const groups = {
   drawings: { name: '03_drawings', extensions: new Set(['.zip', '.rar', '.7z', '.pdf']) },
+  ...(lookupEnabled ? { lookup: { name: '04_drawing_lookup' } } : {}),
   equipment: { name: '02_equipment_lists', extensions: new Set(['.xls', '.xlsx', '.csv', '.doc', '.docx']) },
 };
 const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -130,11 +132,11 @@ function startWorker(dir, operation, options, readVision) {
   });
 }
 
-function queue(dir, state, operation, options, prepare, readVision) {
+function queue(dir, state, operation, options, prepare, readVision, sourceDir) {
   if (running.has(dir)) throw Error('该批次正在运行。');
   if (trashing.has(dir)) throw Error('正在删除该批次的文件，请稍后重试。');
   const workerStatus = operation === 'export' ? 'exporting' : 'running';
-  const ticket = { status: prepare ? 'copying' : workerStatus };
+  const ticket = { status: prepare ? 'copying' : workerStatus, sourceDir };
   running.set(dir, ticket);
   ticket.done = (async () => {
     try {
@@ -156,7 +158,7 @@ function queue(dir, state, operation, options, prepare, readVision) {
 }
 
 export async function createJob({ kind, project, files }, { allowExternal = false, readVision } = {}) {
-  if (!Object.hasOwn(groups, kind)) throw Error('请选择业务类型。');
+  if (!Object.hasOwn(groups, kind) || !groups[kind].extensions) throw Error('请选择业务类型。');
   const title = typeof project === 'string' ? project.trim() : '';
   if (!title || title.length > 100 || /^\.+$/u.test(title) || /[\x00-\x1f/\\]/u.test(title)) throw Error('请填写有效的项目名，长度不超过 100 字。');
   await access(runtime, constants.X_OK).catch(() => {
@@ -171,6 +173,49 @@ export async function createJob({ kind, project, files }, { allowExternal = fals
   await writeJob(dir, state);
   queue(dir, state, 'process', {}, () => stage(dir, group, inputs), kind === 'drawings' ? readVision : undefined);
   return state;
+}
+
+function lookupWords(value) {
+  if (typeof value !== 'string' || value.length > 1000) throw Error('请缩短查找词或图纸范围。');
+  const words = [...new Set(value.split(/[,，、;；\n]+/u).map(word => word.trim()).filter(Boolean))];
+  if (words.length > 50) throw Error('每次最多填写 50 个词。');
+  return words;
+}
+
+function readingDrawings(dir) {
+  return [...running.values()].some(ticket => ticket.sourceDir === dir);
+}
+
+export async function createLookup({ sourceId, terms, scope = '' }) {
+  if (!lookupEnabled) throw Error('图纸查找仅适用于 Mac 版。');
+  const sourceDir = batchDir('drawings', sourceId);
+  const targets = lookupWords(terms);
+  const filters = lookupWords(scope);
+  if (!targets.length) throw Error('请填写要查找的设备或部位名称。');
+  return withIdleBatch(sourceDir, async canonical => {
+    const source = await readJob(sourceDir);
+    if (source.kind !== 'drawings' || !['completed', 'partial'].includes(source.status)) {
+      throw Error('请先完成图纸整理。');
+    }
+    const archives = [];
+    let manifest;
+    for (const path of source.artifacts ?? []) {
+      if (!safeRelativePath(path) || !path.startsWith('03_drawings/output/')) continue;
+      const file = await findManagedFile(sourceDir, path, canonical);
+      if (!file) throw Error('原批次的整理结果已不完整，请重新整理图纸。');
+      if (path.endsWith('.zip')) archives.push(file.target);
+      if (path.endsWith('.csv')) manifest = file.target;
+    }
+    if (!archives.length || !manifest) throw Error('该批次缺少整理后的 ZIP 或 CSV。');
+    const id = randomUUID();
+    const dir = batchDir('lookup', id);
+    const state = { id, kind: 'lookup', project: source.project, sourceId, sourcePartial: source.status === 'partial',
+      terms: targets, scope: filters, status: 'running', createdAt: new Date().toISOString() };
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    await writeJob(dir, state);
+    queue(dir, state, 'process', { archives, manifest }, undefined, undefined, sourceDir);
+    return state;
+  });
 }
 
 export async function getJob(kind, id) {
@@ -200,6 +245,7 @@ export async function getPhase(kind, id) {
 }
 
 export async function jobSources(kind, id) {
+  if (kind === 'lookup') throw Error('请从图纸整理批次重新发起查找。');
   const group = groups[kind];
   const dir = batchDir(kind, id);
   const state = await readJob(dir);
@@ -259,6 +305,9 @@ export async function workbenchOverview(tracked = {}) {
   }));
   return {
     history: jobs.slice(0, 40),
+    ...(lookupEnabled ? {
+      drawingBatches: jobs.filter(job => job.kind === 'drawings' && ['completed', 'partial'].includes(job.status)),
+    } : {}),
     current: Object.fromEntries(entries),
     running: jobs.some(job => activeStatuses.has(job.status)),
   };
@@ -294,7 +343,7 @@ function managedFolders(kind) {
     [`${group}/inbox`]: '原件副本',
     [`${group}/archive`]: '原件副本',
     [`${group}/output`]: '整理结果',
-    ...(kind === 'drawings' ? { review: '原图预览' } : {}),
+    ...(kind === 'drawings' || kind === 'lookup' ? { review: '原图预览' } : {}),
   };
 }
 
@@ -368,7 +417,7 @@ export async function listHistoricalFiles() {
   const batches = [];
   for (const job of await collectJobs()) {
     const dir = batchDir(job.kind, job.id);
-    if (activeStatuses.has(job.status) || running.has(dir) || trashing.has(dir)) continue;
+    if (activeStatuses.has(job.status) || running.has(dir) || readingDrawings(dir) || trashing.has(dir)) continue;
     try {
       const canonical = await canonicalBatchDir(dir);
       const files = [];
@@ -384,7 +433,7 @@ export async function listHistoricalFiles() {
 }
 
 async function withIdleBatch(dir, action) {
-  if (running.has(dir) || trashing.has(dir)) throw Error('该批次正在使用，请稍后重试。');
+  if (running.has(dir) || readingDrawings(dir) || trashing.has(dir)) throw Error('该批次正在使用，请稍后重试。');
   trashing.add(dir);
   try {
     const canonical = await canonicalBatchDir(dir);
@@ -495,8 +544,18 @@ export async function downloadArtifact({ kind, id, artifact }) {
   }
 }
 
-export async function openSource(id, index) {
-  const dir = batchDir('drawings', id);
+export async function openSource(id, index, kind = 'drawings') {
+  if (!['drawings', 'lookup'].includes(kind)) throw Error('不支持此批次的图纸预览。');
+  const dir = batchDir(kind, id);
+  const options = { index };
+  if (kind === 'lookup') {
+    await canonicalBatchDir(dir);
+    const state = await readJob(dir);
+    const row = Number.isInteger(index) && state.matches?.[index];
+    if (!row || basename(row.archive) !== row.archive) throw Error('找不到对应的图面线索。');
+    const source = batchDir('drawings', state.sourceId);
+    options.archive = await artifactTarget(source, '03_drawings/output/' + row.archive);
+  }
   const proc = spawn(runtime, ['-B', workbench, dir, 'source'], {
     cwd: workspace,
     env: workerEnv,
@@ -512,7 +571,7 @@ export async function openSource(id, index) {
     proc.once('error', reject);
     proc.stdin.on('error', reject);
     proc.once('close', code => code === 0 ? done(stdout) : reject(Error(stderr.trim() || '无法预览原图。')));
-    proc.stdin.end(JSON.stringify({ index }));
+    proc.stdin.end(JSON.stringify(options));
   });
   const target = await realpath(JSON.parse(output));
   if (!within(await realpath(dir), target)) throw Error('无法定位该批次的 PDF。');

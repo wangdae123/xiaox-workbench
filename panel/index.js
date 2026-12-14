@@ -3,7 +3,7 @@ import { fileURLToPath } from 'node:url';
 import { createDrawingVision } from './drawing-vision.js';
 import { createUpdater } from './update.js';
 import {
-  createJob, downloadArtifact, exportJob, getJob, getPhase, hasActiveJobs, jobSources, listHistoricalFiles, listJobs,
+  createJob, createLookup, downloadArtifact, exportJob, getJob, getPhase, hasActiveJobs, jobSources, listHistoricalFiles, listJobs,
   openArtifact, openSource, retryDrawingJob, stopJobs, trashEmptyBatch, trashHistoricalFiles, workbenchOverview, workspace,
 } from './jobs.js';
 
@@ -11,7 +11,7 @@ export const inject = ['commands'];
 
 const runtimeDescriptor = fileURLToPath(new URL('./runtime.json', import.meta.url));
 const updateOperations = new Set(['update', 'update-status']);
-const fileOperations = new Set(['start', 'retry-drawings', 'export', 'trash-files', 'trash-empty-batch', 'source', 'reveal', 'download']);
+const fileOperations = new Set(['start', 'lookup', 'retry-drawings', 'export', 'trash-files', 'trash-empty-batch', 'source', 'reveal', 'download']);
 let fileOperationsInFlight = 0;
 const updater = createUpdater(workspace, { isBusy: () => fileOperationsInFlight > 0 || hasActiveJobs() });
 
@@ -59,11 +59,12 @@ async function handleCommand(ctx, { agent, rawInput }, updateOnly = false) {
       case 'phase': payload = await getPhase(args.kind, args.id); break;
       case 'sources': payload = await jobSources(args.kind, args.id); break;
       case 'start': payload = await createJob(args, { allowExternal: true, readVision: createDrawingVision(ctx) }); break;
+      case 'lookup': payload = await createLookup(args); break;
       case 'retry-drawings': payload = await retryDrawingJob(args.id, createDrawingVision(ctx)); break;
       case 'export': payload = await exportJob(args); break;
       case 'reveal': await openArtifact(args); payload = { opened: true }; break;
       case 'download': payload = await downloadArtifact(args); break;
-      case 'source': await openSource(args.id, args.index); payload = { opened: true }; break;
+      case 'source': await openSource(args.id, args.index, args.kind); payload = { opened: true }; break;
       default: throw Error('未知的小X操作。');
     }
     return { kind: 'success', text: JSON.stringify(payload) };

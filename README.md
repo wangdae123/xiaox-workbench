@@ -30,11 +30,13 @@
 
 图纸整理逐张提取 PDF 文字层并进行本地 OCR。需要补读时，小X使用已登录的 DSH 账号或已配置的 DeepSeek API 密钥，仅向 DeepSeek Flash 发送局部截图。无法补读的字段按文件名和同组图纸信息补齐。整理清单记录每张图的命名依据，缓存仅保存已识别的字段。
 
+Mac 版整理完成后可点「查找设备与部位」，或在「图纸查找」选择历史批次。小X按专业和图名选图，查找气体灭火系统、防火窗、消防水泵房、各类风机房及消防电梯机房，生成带红框截图的可编辑 Word 现场对照表。[查看选图和合并规则](panel/README.md#图纸查找)
+
 ## 文件和依赖
 
 - `panel/` 是 DeepSeek Harness 本地插件包。
 - `processors/` 包含处理器、图签读取器与原生 XLS 写入器。Mac 的本地识别使用 PDFKit/Vision，Windows 使用 PDFium 和 RapidOCR。`rules/` 保存工作区规则。
-- 两项业务分别在 `02_equipment_lists/batches/`、`03_drawings/batches/` 保存原件副本、任务状态和产物。
-- Python 包版本见 `requirements.txt`。7z/RAR 支持本机 7-Zip 或 bsdtar。XLS 写入器使用 JDK、Maven 和本机 Maven 缓存。需要处理旧 Word `.doc` 时，需安装 LibreOffice。
+- 设备清单和图纸整理分别在 `02_equipment_lists/batches/`、`03_drawings/batches/` 保存原件副本、任务状态和产物。查找结果独立保存在 `04_drawing_lookup/batches/`。
+- Mac 和 Windows 分别通过 `requirements-macos.txt` 和 `requirements-windows.txt` 安装依赖，共用依赖见 `requirements.txt`。7z/RAR 支持本机 7-Zip 或 bsdtar。XLS 写入器使用 JDK、Maven 和本机 Maven 缓存。需要处理旧 Word `.doc` 时，需安装 LibreOffice。
 
 仓库内的设备清单模板保留表头、样式和数据验证，便于生成原生 `.xls`。各台设备的原件副本、批次记录、成品和运行配置保存在本机。

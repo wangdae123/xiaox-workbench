@@ -209,6 +209,10 @@ def run(job: Path, operation: str, config: dict, *, read_vision=None) -> int:
             result = equipment_preview(job)
         elif operation == "process" and state["kind"] == "drawings":
             result = drawing_outputs(job, state, read_vision=read_vision)
+        elif operation == "process" and state["kind"] == "lookup" and sys.platform == "darwin":
+            from drawing_lookup import lookup
+
+            result = lookup(job, state, config, lambda progress: write_state(job, {**state, "progress": progress}))
         else:
             raise ValueError("无法识别该任务操作。")
     except Exception as exc:
@@ -230,7 +234,13 @@ if __name__ == "__main__":
         options = json.load(sys.stdin)
     if sys.argv[2] == "source":
         try:
-            print(json.dumps(str(source_preview(batch, options["index"])), ensure_ascii=False))
+            if "archive" in options and sys.platform == "darwin":
+                from drawing_lookup import preview_match
+
+                pdf = preview_match(batch, options["index"], Path(options["archive"]))
+            else:
+                pdf = source_preview(batch, options["index"])
+            print(json.dumps(str(pdf), ensure_ascii=False))
         except Exception as error:
             raise SystemExit(str(error)) from error
     else:

@@ -10,6 +10,7 @@ __pycache__/
 /02_equipment_lists/templates/*
 !/02_equipment_lists/templates/设备清单模版.xls
 /03_drawings/
+/04_drawing_lookup/
 /processors/poi/target/
 /processors/titleblock_reader
 /panel/runtime.json
