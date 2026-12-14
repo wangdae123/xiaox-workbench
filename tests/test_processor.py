@@ -979,6 +979,32 @@ class TitleblockProcessingTests(unittest.TestCase):
         self.assertEqual(processor._floor_code("车间1 3层平面图"), "03")
         self.assertEqual(processor._floor_code("19 2层平面图"), "02")
 
+    def test_shared_subproject_numbers_are_removed_before_naming_and_grouping(self):
+        self.assertEqual(processor._titleblock_building("教师公寓-2、-3"), "教师公寓")
+        self.assertEqual(processor._titleblock_building("－3"), "")
+        self.assertEqual(processor._strip_confirmed_building(
+            "教师公寓-2、教师公寓-3、三~十二层平面图", "教师公寓",
+        ), "三~十二层平面图")
+        self.assertEqual(processor._strip_confirmed_building("公寓A区二至五层平面图", "公寓"), "A区二至五层平面图")
+
+    def test_numbered_single_sheet_keeps_complete_floor_when_ocr_or_flash_disagrees(self):
+        expected = "三至十二层火灾自动报警平面图"
+        wrong = "教师公寓-2、-3 二层火灾自动报警平面图"
+
+        def read_vision(path, fields):
+            self.assertIn("title", fields)
+            return {"title": {"value": "十二层火灾自动报警平面图", "evidence": "十二层火灾自动报警平面图"}}
+
+        result = processor._resolve_pdf_fields(
+            Path("sheet.pdf"), {"title": wrong, "method": processor._FLASH_METHOD},
+            filename_title=expected, filename_code="DX-GN-03", source_discipline="电气",
+            source_building="教师公寓", page_number=0, read_vision=read_vision,
+        )
+        self.assertEqual(result["title"], expected)
+        self.assertEqual(result["method"], processor._FILENAME_METHOD)
+        self.assertTrue(processor._single_sheet_plan_floor_conflict(expected, "三至五层火灾自动报警平面图", "DX-GN-03"))
+        self.assertFalse(processor._single_sheet_plan_floor_conflict(expected, "三至十二层局部火灾自动报警平面图", "DX-GN-03"))
+
     def test_processing_dir_cleaned_on_exception_and_no_empty_zip(self):
         from unittest.mock import patch
 
