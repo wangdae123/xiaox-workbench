@@ -174,11 +174,14 @@ test('drawing-vision falls back to API key instead of resending same stale DSH t
   ]);
 });
 
-async function loadClientAndInvoke({ scriptUrl, hasCurrentScript = true, fetchImpl, remote }) {
+async function loadClientAndInvoke({ scriptUrl, hasCurrentScript = true, fetchImpl, remote, pathFor }) {
   const source = await readFile(new URL('../panel/client.js', import.meta.url), 'utf8');
   let moduleDef;
   const store = new Map();
   let capturedInvoke;
+  let workbench;
+  let hookValues;
+  let hookIndex;
   const sandbox = {
     URL,
     Promise,
@@ -204,6 +207,7 @@ async function loadClientAndInvoke({ scriptUrl, hasCurrentScript = true, fetchIm
       setItem: (key, val) => store.set(key, String(val)),
     },
     window: {
+      __DSH_HOST_PATHS__: pathFor ? { pathFor } : undefined,
       __ModuleLoader__: {
         load(def) { moduleDef = def; },
       },
@@ -212,11 +216,19 @@ async function loadClientAndInvoke({ scriptUrl, hasCurrentScript = true, fetchIm
   vm.runInNewContext(source, sandbox);
   const plugin = moduleDef.factory(() => ({
     Fragment: Symbol('Fragment'),
-    createElement: (type, props) => ({ type, props }),
+    createElement: (type, props, ...children) => ({ type, props, children }),
     useEffect() {},
     useLayoutEffect() {},
     useRef: () => ({ current: null }),
-    useState: init => [typeof init === 'function' ? init() : init, () => {}],
+    useState(init) {
+      const initial = () => typeof init === 'function' ? init() : init;
+      if (!hookValues) return [initial(), () => {}];
+      const index = hookIndex++;
+      if (!(index in hookValues)) hookValues[index] = initial();
+      return [hookValues[index], next => {
+        hookValues[index] = typeof next === 'function' ? next(hookValues[index]) : next;
+      }];
+    },
     useSyncExternalStore: () => true,
   }));
   const ctx = {
@@ -234,7 +246,8 @@ async function loadClientAndInvoke({ scriptUrl, hasCurrentScript = true, fetchIm
       register(meta, render) {
         if (meta.name === 'shell.overlay') {
           const el = render();
-          el.type(el.props);
+          const overlay = el.type(el.props);
+          workbench = overlay.children.find(child => child?.type?.name === 'Workbench');
           capturedInvoke = el.props.invoke;
         }
       },
@@ -242,8 +255,48 @@ async function loadClientAndInvoke({ scriptUrl, hasCurrentScript = true, fetchIm
     remote,
   };
   plugin.apply(ctx);
-  return { invoke: capturedInvoke, store };
+  return { invoke: capturedInvoke, store, renderWorkbench(invoke) {
+    hookValues ??= [];
+    hookIndex = 0;
+    return workbench.type({ ...workbench.props, invoke });
+  } };
 }
+
+test('the next drawing batch uses its own project instead of the submitted draft name', async () => {
+  const { renderWorkbench } = await loadClientAndInvoke({
+    scriptUrl: 'file:///tmp/xiaox-workbench/panel/client.js',
+    remote: {}, pathFor: file => `/tmp/${file.name}`,
+  });
+  const submissions = [];
+  const invoke = async params => {
+    if (params.action === 'overview') return { history: [], current: {}, running: false };
+    submissions.push(params.project);
+    return { id: 'test', kind: 'drawings', status: 'completed', project: params.project };
+  };
+  function find(node, pred) {
+    if (node && pred(node)) return node;
+    for (const child of (Array.isArray(node) ? node : node?.children ?? [])) {
+      const match = find(child, pred);
+      if (match) return match;
+    }
+  }
+  const render = () => renderWorkbench(invoke);
+  const project = () => find(render(), node => node.props?.placeholder === '输入项目名称').props;
+  const importFiles = (...names) => find(render(), node => node.props?.multiple).props.onChange({
+    target: { files: names.map(name => ({ name, size: 42 })) },
+  });
+
+  find(render(), node => node.type === 'button' && node.children.includes('图纸整理')).props.onClick();
+  importFiles('教师公寓-3_电气_教师公寓-2、教师公寓-3.zip', '教师公寓-3_建筑_教师公寓-2、教师公寓-3.zip');
+  assert.equal(project().value, '教师公寓-3');
+  project().onChange({ target: { value: '教师公寓自定义项目' } });
+  find(render(), node => node.type === 'form').props.onSubmit({ preventDefault() {} });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(submissions, ['教师公寓自定义项目']);
+  assert.equal(project().value, '');
+  importFiles('学生宿舍B5_电气_学生宿舍B5.zip', '学生宿舍B5_建筑_学生宿舍B5.zip');
+  assert.equal(project().value, '学生宿舍B5');
+});
 
 test('client opens with empty preferences from the new install directory', async () => {
   const path = '/Users/test/Documents/deepseek-harness/xiaox-workbench';

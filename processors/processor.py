@@ -283,7 +283,7 @@ def _is_project_level_building(building: str, project_name: str) -> bool:
 
 
 def _pdf_building_key(value: str) -> str:
-    key = _norm_for_match(value)
+    key = _norm_for_match(value).replace("宿舎", "宿舍")
     key = re.sub(r"^地块[一二三四五六七八九十\d]+[_-]+(?=\d+#)", "", key)
     return re.sub(r"办公(?:楼)?((?:及|和)\d+#)(?:商业|商|业)$", r"办公\1商业", key)
 
@@ -2224,6 +2224,23 @@ def _titleblock_building(value: str) -> str:
     return _compact_building_name(value)
 
 
+def _building_from_titleblock_and_source(value: str, source: str) -> str:
+    source_key = _pdf_building_key(source)
+    parts = re.split(r"[、,]", _pdf_building_key(value))
+    if source_key and any(part == source_key or part.endswith(source_key) and re.fullmatch(
+        r".+(?:校区|园区)", part[:-len(source_key)],
+    ) for part in parts):
+        return source
+    # A shared title block lists full or abbreviated building names. Resolve it only
+    # when the explicit source names one of those buildings from the same group.
+    source_unit = re.fullmatch(r"(.+?)([a-z]\d{1,4}[a-z]?)", source_key)
+    if source_unit and len(parts) > 1 and parts[0].startswith(source_unit[1]):
+        units = [part.removeprefix(source_unit[1]) for part in parts]
+        if source_unit[2] in units and all(re.fullmatch(r"[a-z]\d{1,4}[a-z]?", unit) for unit in units):
+            return source
+    return _titleblock_building(value)
+
+
 def _drawing_heading(lines: list[dict], *, top: bool) -> str:
     candidates: dict[str, tuple[float, float]] = {}
     for line in lines:
@@ -2539,7 +2556,8 @@ def _continuous_pdf_title(path: Path) -> str:
     text = _norm_for_match(result.stdout)
     titles = ("建筑消防设计说明书", "消防设计说明书", "防烟排烟系统计算书", "防排烟计算书", "防烟计算书")
     cover = text[:280]
-    lines = [_norm_for_match(line) for line in result.stdout[:280].splitlines() if line.strip()]
+    lines = [re.sub(r"\s+", "", unicodedata.normalize("NFKC", line))
+             for line in result.stdout[:280].splitlines() if line.strip()]
     cover_fields = ("工程名称" in cover or "项目名称" in cover) and re.search(r"建设单位|设计单位|设计编号", cover)
     for index, line in enumerate(lines):
         heading = re.fullmatch(r"(?:(建筑)[、,]?)?消防(?:设计)?(说明)?专篇(封面|\([^()]{1,40}\))?", line)
@@ -2561,7 +2579,10 @@ def _pdf_admin_prescreen_reason(title: str) -> str:
 def _pdf_prescreen_reason(title: str) -> str:
     stem = _norm_for_match(Path(title).stem)
     stem = re.sub(r"(?:变更[-—]?)?第\d+版(?:\d+(?:kb|mb))?$", "", stem).strip("-_")
-    if re.fullmatch(r"(?:封面|(?:封面)?(?:图纸)?目录[一二三四五六七八九十\d]*)", stem):
+    if re.fullmatch(
+        r"(?:封面|(?:封面)?(?:图纸)?目录[一二三四五六七八九十\d]*|"
+        r"(?:通风|暖通|建筑|电气|给排水|结构|装修)(?:专业)?图纸(?:总)?目录[一二三四五六七八九十\d]*)", stem,
+    ):
         return "文件名初筛：封面或目录"
     return ""
 
@@ -2606,6 +2627,22 @@ _FILENAME_METHOD = "按文件名整理"
 _GENERIC_METHOD = "自动编号"
 
 
+def _numbered_elevation_title(title: str) -> str:
+    axis = r"[A-Z][A-Z0-9]*-[A-Z0-9]+"
+    axes = re.fullmatch(rf"({axis})\s*[+~～至—–-]\s*({axis})\s*\+?\s*立面图", title, re.I)
+    return f"{axes[1].upper()}至{axes[2].upper()}立面图" if axes else ""
+
+
+_CHANGE_NOTICE_CODE = re.compile(r"G-[A-Z0-9]+(?:-[A-Z0-9]+)*-\d+", re.I)
+
+
+def _numbered_notice_title(title: str, code: str) -> str:
+    if not _CHANGE_NOTICE_CODE.fullmatch(code):
+        return ""
+    notice = re.search(r"(?:变更|更改|修改)通知(?:单|书)?([一二三四五六七八九十\d]{1,3})$", _norm_for_match(title))
+    return f"设计变更通知单{notice[1]}" if notice else ""
+
+
 def _filename_drawing_title(name: str, guess: str) -> str:
     source = _PAPER_SIZE_PREFIX.sub("", Path(name).stem)
     stem = source if source != Path(name).stem else Path(guess).stem
@@ -2615,7 +2652,7 @@ def _filename_drawing_title(name: str, guess: str) -> str:
     ):
         return ""
     match = re.fullmatch(r".+(?:平面|剖面|立面)", stem)
-    return stem + "图" if match else stem
+    return stem + "图" if match else _numbered_elevation_title(stem) or stem
 
 
 def _compare_drawing_field(value: str) -> str:
@@ -2648,9 +2685,21 @@ def _single_sheet_plan_floor_conflict(filename_title: str, candidate: str, filen
     return list(map(_chinese_number, expected_levels)) != list(map(_chinese_number, observed_levels))
 
 
+def _single_sheet_title_conflict(source: str, candidate: str, code: str) -> bool:
+    if _single_sheet_plan_floor_conflict(source, candidate, code):
+        return True
+    axes = _numbered_elevation_title(source)
+    if axes and _sheet_code(code) and candidate.endswith("立面图"):
+        return _numbered_elevation_title(candidate) != axes
+    notice = _numbered_notice_title(source, code)
+    return bool(notice and _compare_drawing_field(candidate) != _compare_drawing_field(notice))
+
+
 def _sheet_code(value: str) -> bool:
-    return bool(re.fullmatch(r"[a-z0-9建施水电暖消结通]{0,12}[-–—_.]?[a-z0-9]{0,12}\d[a-z0-9._-]{0,12}",
-                             _norm_for_match(value)))
+    compact = _norm_for_match(value)
+    return bool(_CHANGE_NOTICE_CODE.fullmatch(compact) or re.fullmatch(
+        r"[a-z0-9建施水电暖消结通]{0,12}[-–—_.]?[a-z0-9]{0,12}\d[a-z0-9._-]{0,12}", compact,
+    ))
 
 
 _LOW_CONFIDENCE_OCR_METHODS = {"图面上方标题OCR", "图面图名OCR", _SIDEWAYS_FOCUS_METHOD}
@@ -2737,7 +2786,13 @@ def _resolve_pdf_fields(
         filename_title, filename_code = "", ""
     title_building = source_building or _titleblock_building(local.get("building", ""))
     filename_title = _strip_confirmed_building(filename_title, title_building)
+    numbered_notice = _numbered_notice_title(filename_title, filename_code)
+    filename_title = numbered_notice or filename_title
     local_title = _strip_confirmed_building(local.get("title", ""), title_building)
+    if (local_title.count("(") + local_title.count("（") > local_title.count(")") + local_title.count("）")
+            and filename_title.endswith((")", "）"))
+            and _compare_drawing_field(filename_title) == _compare_drawing_field(local_title)):
+        local_title = filename_title
     if local_title != local.get("title", ""):
         local = {**local, "title": local_title}
     local_code = local.get("code", "")
@@ -2746,9 +2801,9 @@ def _resolve_pdf_fields(
     comparable = _valid_titleblock_title(filename_title) and filename
     locally_expanded = re.sub(r"(?:设计总|设计)说明$", "说明", title) == filename
     trusted = local.get("method") in {"原图图签核对", _FLASH_METHOD, "整册PDF封面标题", "变更通知表头OCR"}
-    floor_conflict = (local.get("method") not in {"图签文字", "原图图签核对"}
-                      and _single_sheet_plan_floor_conflict(filename_title, local_title, filename_code))
-    title_conflict = floor_conflict or (
+    source_conflict = (local.get("method") not in {"图签文字", "原图图签核对"}
+                       and _single_sheet_title_conflict(filename_title, local_title, filename_code))
+    title_conflict = source_conflict or (
         comparable and title != filename and not locally_expanded and not trusted
         and not _more_complete_sheet_title(local_title, filename_title)
     )
@@ -2765,7 +2820,8 @@ def _resolve_pdf_fields(
     if not local_title_valid or title_conflict or partial_schedule or sideways_title:
         needed.append("title")
     if (local.get("code_method") != "原图图签核对"
-            and ((not _sheet_code(local_code) and (local_code or filename_code or "title" in needed)) or code_conflict)):
+            and ((not _sheet_code(local_code) and (local_code or filename_code or "title" in needed))
+                 or code_conflict or (numbered_notice and not _CHANGE_NOTICE_CODE.fullmatch(local_code)))):
         needed.append("code")
     if not (_discipline_from_text(local.get("discipline", "")) or source_discipline
             or _norm_for_match(local_title) in _GENERAL_SITE_PLAN_TITLES):
@@ -2792,9 +2848,11 @@ def _resolve_pdf_fields(
                 and (comparable or local_title_valid and not sideways_title)
                 and not any(_delete_reason(item, source_discipline, item) for item in (filename_title, local_title) if item)
             )
-            wrong_floor = _single_sheet_plan_floor_conflict(filename_title, vision["title"], filename_code)
-            if dropped_protection or introduced_delete or wrong_floor:
+            disagrees_with_source = _single_sheet_title_conflict(filename_title, vision["title"], filename_code)
+            if dropped_protection or introduced_delete or disagrees_with_source:
                 vision.pop("title")
+        if numbered_notice and not _CHANGE_NOTICE_CODE.fullmatch(vision.get("code", "")):
+            vision.pop("code", None)
         result.update(vision)
         if "title" in vision:
             result["method"] = _FLASH_METHOD
@@ -2804,7 +2862,7 @@ def _resolve_pdf_fields(
             result["code_method"] = _FLASH_METHOD
         if vision:
             result["vision"] = "1"
-    if floor_conflict and not result.get("title"):
+    if source_conflict and not result.get("title"):
         result.update(title=filename_title, method=_FILENAME_METHOD)
     elif (partial_schedule or sideways_title and not title_conflict) and local_title_valid and not result.get("title"):
         result.update(title=local_title, method=local["method"])
@@ -3137,7 +3195,9 @@ def _execute_pending_batch(
                 pdf_records[archive, member, page_number] = record
                 if initial or record.get("failure"):
                     continue
-                label = _titleblock_building(record.get("building", ""))
+                label = _building_from_titleblock_and_source(
+                    record.get("building", ""), context_building or named_building or default_building,
+                )
                 if _is_noise_building_part(label):
                     label = ""
                 source_label = next((name for name in (named_building, context_building, default_building)

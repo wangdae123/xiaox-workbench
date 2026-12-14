@@ -1030,6 +1030,28 @@ class TitleblockProcessingTests(unittest.TestCase):
                     processor.process_pending_batch(root, read_titleblocks=True, automatic=True)
             self.assertEqual(list(paths["processing"].iterdir()), [])
 
+    def test_shared_titleblock_uses_the_explicit_source_building(self):
+        for label in ("学生宿舍B3、B4、B5", "广州软件学院江门校区学生宿舍B5", "学生宿舎 B5"):
+            with self.subTest(label=label):
+                self.assertEqual(processor._building_from_titleblock_and_source(label, "学生宿舍B5"), "学生宿舍B5")
+        self.assertEqual(processor._building_from_titleblock_and_source("学生宿舍B4", "学生宿舍B5"), "学生宿舍B4")
+
+    def test_numbered_source_titles_preserve_elevation_axes_and_notice_identity(self):
+        for source, code, recognized, method, expected in (
+            ("B5-12+B5-1+立面图", "JB5-L-02", "B5-1~B5-7立面图", processor._FLASH_METHOD, "B5-12至B5-1立面图"),
+            ("学生公寓B5变更通知1", "G-N-001", "N-P-1首层通风平面图", "图面图名OCR", "设计变更通知单1"),
+        ):
+            with self.subTest(code=code):
+                result = processor._resolve_pdf_fields(
+                    Path("sheet.pdf"), {"title": recognized, "method": method},
+                    filename_title=processor._filename_drawing_title("sheet.pdf", f"{source}.pdf"),
+                    filename_code=code, source_discipline="暖通", source_building="学生宿舍B5",
+                    page_number=0, read_vision=lambda path, fields: {"title": {"value": recognized, "evidence": recognized}},
+                )
+                self.assertEqual(result["title"], expected)
+        self.assertTrue(processor._pdf_prescreen_reason("通风图纸目录 变更-第4版487KB.pdf"))
+        self.assertFalse(processor._pdf_prescreen_reason("通风防排烟设计和施工说明A.pdf"))
+
     def test_preflight_blocks_traversal_and_oversized_external_archive(self):
         from unittest.mock import patch
 

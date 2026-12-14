@@ -101,7 +101,15 @@ window.__ModuleLoader__.load({
     const active = new Set(['copying', 'running', 'exporting']);
     const equipmentFields = ['系统', '设备名称', '数量', '出厂日期', '型号 / 厂家', '证明文件', '合格证'];
     const drawingFields = ['判断单体', '判断专业', '整理图名', '整理图号', '命名依据', '原PDF页码', '状态', '说明'];
-    const emptyDraft = { files: [], project: '' };
+    const emptyDraft = { files: [], project: null };
+    function suggestProject(files, kind) {
+      const stems = files.map(file => file.name.replace(/\.[^.]+$/u, ''));
+      if (kind === 'drawings') {
+        const project = stems[0]?.match(/^(.+?)_(?:建筑|电气|给排水|暖通|装修|幕墙|结构)_.+$/u)?.[1];
+        if (project && stems.every(stem => stem.startsWith(`${project}_`))) return project.trim().slice(0, 100);
+      }
+      return (stems[0] || '').replace(/[_ -]*(?:收图纸|图纸|设备清单)$/u, '').slice(0, 100);
+    }
     const dateTime = new Intl.DateTimeFormat('zh-CN', { month: 'numeric', day: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
     const clockDate = new Intl.DateTimeFormat('zh-CN', { dateStyle: 'long' });
     const clockWeekday = new Intl.DateTimeFormat('zh-CN', { weekday: 'long' });
@@ -1005,7 +1013,8 @@ window.__ModuleLoader__.load({
       const trackedJobs = useRef({});
       const operation = operations[page];
       const job = operation ? current[page] : historyJob;
-      const { project, files } = drafts[page] ?? emptyDraft;
+      const { project: projectOverride, files } = drafts[page] ?? emptyDraft;
+      const project = projectOverride ?? suggestProject(files, page);
       const systems = classifications[job?.id] ?? {};
 
       async function refresh() {
@@ -1109,8 +1118,7 @@ window.__ModuleLoader__.load({
           items.push({ name: file.name, path, bytes: file.size });
         }
         const list = [...new Map([...files, ...items].map(file => [file.path, file])).values()];
-        const guess = items[0].name.replace(/\.[^.]+$/u, '').replace(/[_ -]*(?:收图纸|图纸|设备清单)$/u, '');
-        updateDraft(page, { files: list, project: project.trim() ? project : guess.slice(0, 100) });
+        updateDraft(page, { files: list });
         setError('');
       }
 
@@ -1153,7 +1161,7 @@ window.__ModuleLoader__.load({
         if (busy || running || !project.trim() || !files.length) return;
         action({ action: 'start', kind: page, project, files: files.map(file => file.path) }, async result => {
           pendingFocus.current = 'current';
-          updateDraft(result.kind, { files: [] });
+          updateDraft(result.kind, emptyDraft);
           await applyJob(result);
         });
       }
