@@ -16,7 +16,9 @@ from PIL import Image, ImageDraw
 
 import drawing_lookup as lookup
 from drawing_geometry import Plan, plan_geometry
-from lookup_rules import FIRE_LIFT, GAS, PUMP, VALVE, WINDOW, combine_plans, consolidate, sheet_terms, window_schedule
+from lookup_rules import (FIRE_LIFT, GAS, PUMP, VALVE, WINDOW, combine_plans, consolidate,
+                          landmarks, plan_groups, sheet_terms, window_schedule)
+from room_geometry import Linework, room_layout
 from workbench import run
 
 
@@ -146,7 +148,7 @@ class DrawingLookupTest(unittest.TestCase):
         self.assertEqual(first["location"], "首层右下")
         self.assertNotIn("nearby", first)
 
-    def test_custom_alarm_valve_aliases_use_one_preset_and_one_crop(self):
+    def test_custom_alarm_valve_aliases_use_one_preset_and_one_plan(self):
         with tempfile.TemporaryDirectory() as directory:
             job = Path(directory)
             config, state = self.make_fixture(job)
@@ -157,12 +159,13 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertEqual([m["term"] for m in result["matches"]], [VALVE])
             doc = Document(job / result["artifacts"][0])
             self.assertEqual(len(doc.inline_shapes), 1)
-            self.assertIn(VALVE, doc.tables[0].cell(1, 0).text)
-            self.assert_title_then_table(doc)
+            self.assert_only_plans(doc)
 
-    def assert_title_then_table(self, document):
-        self.assertEqual([p.text for p in document.paragraphs], ["测试 消防设备与特殊部位现场对照"])
-        self.assertEqual([n.tag.split("}")[-1] for n in document.element.body], ["p", "tbl", "sectPr"])
+    def assert_only_plans(self, document):
+        self.assertFalse(document.tables)
+        self.assertFalse(any(p.text for p in document.paragraphs))
+        self.assertFalse(document.element.body.xpath(".//w:t"))
+        self.assertEqual(len(document.sections), len(document.inline_shapes))
 
     def test_fire_lift_roof_and_highest_plan_per_building_before_scope(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -204,8 +207,9 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertEqual(result["counts"]["hits"], 1)
             doc = Document(job / result["artifacts"][0])
             self.assertEqual(len(doc.inline_shapes), 1)
-            self.assertIn("二层西北侧", doc.tables[0].cell(1, 0).text)
-            self.assertIn(FIRE_LIFT, doc.tables[0].cell(1, 0).text)
+            self.assert_only_plans(doc)
+            self.assertEqual(result["matches"][0]["location"], "二层西北侧")
+            self.assertEqual(result["matches"][0]["term"], FIRE_LIFT)
 
     def test_one_record_per_room_even_with_repeated_room_names(self):
         page = {"ocr": [line("配电房", .72, .2, .04), line("配电房", .87, .22, .04),
@@ -252,6 +256,86 @@ class DrawingLookupTest(unittest.TestCase):
         self.assertEqual(window_schedule({"text": [line("FC-1521")]}), (True, {"fc1521"}))
         page = {"text": [line("C1515", .16, .22), line("乙级防火窗", .27, .22), line("C1520", .16, .18)]}
         self.assertEqual(window_schedule(page), (True, {"c1515"}))
+        # Two schedule blocks on one row, the code on the right is an ordinary window.
+        page = {"text": [line("C1140", .37), line("FC甲2115", .60),
+                         line("钢质防火窗", .68), line("C2417a", .72)]}
+        self.assertEqual(window_schedule(page), (True, set()))
+
+    def test_exterior_callout_follows_leader_into_room_and_one_plan_has_multiple_frames(self):
+        def path(*points):
+            return [(x, y, 0 if i else 2) for i, (x, y) in enumerate(points)]
+
+        walls = [path((x, 80), (x, 400)) for x in (150, 155, 400, 405, 610, 615)]
+        walls += [path((150, y), (615, y)) for y in (80, 85, 395, 400)]
+        # Text and underline outside the left wall, with a separately drawn leader.
+        leaders = [path((60, 300), (140, 300)), path((140, 300), (165, 319))]
+        self.assertEqual(Linework(leaders).target([60, 300, 80, 10]), (165, 319))
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            config, state = self.make_fixture(job)
+            state.update(scope=["首层"], terms=[GAS, VALVE])
+            manifest = Path(config["manifest"])
+            manifest.write_text(manifest.read_text(encoding="utf-8-sig").replace("首层平面图", "首层消防平面图"),
+                                encoding="utf-8-sig")
+            page = {"ocr": [line("七氟丙烷气瓶", 60/800, .60), line("柜式七氟丙烷", .37, .22),
+                            line("储油间", .03, .54), line("配电房", .30, .45),
+                            line("配电房", .53, .47), line("七氟丙烷", .60, .26),
+                            line("报警阀间", .6, .42)]}
+            with patch("room_geometry._paths", return_value=walls + leaders), \
+                    patch.object(lookup, "read_pages", return_value=[page]):
+                result = lookup.lookup(job, state, config, lambda _: None)
+            gas = [h for h in result["matches"] if h["term"] == GAS]
+            self.assertEqual([len(h["marks"]) for h in gas], [2, 1])
+            self.assertEqual([h["room"] for h in gas], ["配电房"] * 2)
+            self.assertAlmostEqual(gas[0]["box"][0], 150/800, delta=.01)
+            self.assertAlmostEqual(gas[0]["box"][2], 250/800, delta=.01)
+            self.assertAlmostEqual(gas[0]["box"][3], 320/500, delta=.02)
+            self.assertEqual(result["counts"]["estimated"], 0)
+            self.assertEqual(result["counts"]["plans"], 1)
+            doc = Document(job / result["artifacts"][0])
+            self.assert_only_plans(doc)
+            self.assertEqual(len(doc.inline_shapes), 1)
+            blip = doc.inline_shapes[0]._inline.graphic.graphicData.pic.blipFill.blip
+            with Image.open(io.BytesIO(doc.part.related_parts[blip.embed].blob)) as image:
+                red = (234, 23, 28)
+                for x in (.19, .50, .765):
+                    self.assertTrue(any(image.getpixel((round((x+dx/800)*image.width), image.height//2)) == red
+                                        for dx in range(-6, 7)))
+                self.assertFalse(any(px == red for px in image.crop((0, 0, image.width//6, image.height)).get_flattened_data()))
+
+    def test_raster_room_recovers_doors_and_keeps_recess(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "plan.pdf"
+            im = Image.new("RGB", (800, 500), "white")
+            ImageDraw.Draw(im).line([(170, 400), (80, 400), (80, 80), (470, 80),
+                                     (470, 220), (300, 220), (300, 400), (200, 400)], fill="black", width=4)
+            im.save(path)
+            geometry = room_layout(path, 1)
+            cell = geometry.room_at((130, 150))
+            self.assertIsNotNone(cell)
+            self.assertEqual(cell, geometry.room_at((390, 360)))
+            self.assertFalse(geometry.contains(cell, [.48, .28, .04, .04]))
+            self.assertGreaterEqual(len(geometry.outline(cell)), 6)
+
+    def test_align_same_floor_only_with_consistent_distributed_landmarks(self):
+        def reference(dx, dy, last=.6):
+            return landmarks({"text": [line("配电房", .15+dx, .25+dy), line("值班室", .45+dx, .45+dy),
+                                       line("储油间", last+dx, .65+dy)]}, Plan(1000, 800))
+        first = {"discipline": "消防", "page": 1, "building": "A", "floor": "一层",
+                 "box": [.45, .43, .08, .05], "outline": [[.45, .43], [.53, .43], [.53, .48], [.45, .48]]}
+        second = {**first, "discipline": "建筑", "floor": "首层"}
+        refs = {("F", 1): reference(.03, .04), ("A", 1): reference(0, 0)}
+        pairs = [(first, "F"), (second, "A")]
+        ((key, hits, frames),) = plan_groups(pairs, refs)
+        self.assertEqual(key, ("F", 1))
+        self.assertEqual(len(hits), 2)
+        self.assertAlmostEqual(frames[1][0][0], .48)
+        self.assertAlmostEqual(frames[1][0][1], .47)
+        self.assertEqual(second["outline"][0], [.45, .43])
+        for changes in [{"floor": "二层"}, {"building": "B"}]:
+            self.assertEqual(len(list(plan_groups([pairs[0], ({**second, **changes}, "A")], refs))), 2)
+        refs["A", 1] = reference(0, 0, .5)
+        self.assertEqual(len(list(plan_groups(pairs, refs))), 2)
 
     def make_fixture(self, folder):
         fields = ["状态", "输出相对路径", "判断单体", "判断专业", "整理图名", "整理图号", "原PDF页码"]
@@ -317,7 +401,7 @@ class DrawingLookupTest(unittest.TestCase):
             with patch.object(lookup, "read_pages", side_effect=pages):
                 result = lookup.lookup(job, state, config, progress.append)
             self.assertEqual([p["title"] for p in progress[:4]], [d[2] for d in drawings[5:]])
-            self.assertEqual(result["counts"], {"sheets": 8, "pages": 8, "hits": 4, "unchecked": 1})
+            self.assertEqual(result["counts"], {"sheets": 8, "pages": 8, "hits": 4, "plans": 4, "estimated": 0, "unchecked": 1})
             self.assertEqual([m["building"] for m in result["matches"]], list("BCDE"))
             self.assertEqual([m["evidence"] for m in result["matches"]], ["C1515", "FC-1122", "防火窗", "FC1122"])
             self.assertEqual(len(Document(job / result["artifacts"][0]).inline_shapes), 4)
@@ -339,7 +423,7 @@ class DrawingLookupTest(unittest.TestCase):
             document = Document(job / result["artifacts"][0])
             self.assertNotIn(WINDOW, "".join(p.text for p in document.paragraphs))
 
-    def test_word_with_real_crops_multiple_zips_and_pages(self):
+    def test_word_with_whole_drawings_multiple_zips_and_pages(self):
         with tempfile.TemporaryDirectory() as directory:
             job = Path(directory).resolve()
             config, _ = self.make_fixture(job)
@@ -349,20 +433,20 @@ class DrawingLookupTest(unittest.TestCase):
                 run(job, "process", config)
             result = json.loads((job / "job.json").read_text())
             self.assertEqual(result["status"], "partial", result)
-            self.assertEqual(result["counts"], {"sheets": 4, "pages": 4, "hits": 2, "unchecked": 3})
+            self.assertEqual(result["counts"], {"sheets": 4, "pages": 4, "hits": 2, "plans": 2, "estimated": 2, "unchecked": 3})
             self.assertEqual(result["matches"][-1]["page"], 2)
             self.assertEqual(len(result["artifacts"]), 1)
             document = Document(job / result["artifacts"][0])
             self.assertEqual(len(document.inline_shapes), 2)
-            self.assert_title_then_table(document)
+            self.assert_only_plans(document)
             self.assertEqual(len(result["issues"]), 3)
             self.assertTrue(all(item["member"] and item["issue"] for item in result["issues"]))
-            self.assertIn("消防水泵房", document.tables[0].cell(1, 0).text)
-            self.assertIn("首层左侧", document.tables[0].cell(1, 0).text)
+            self.assertEqual(result["matches"][0]["term"], PUMP)
+            self.assertEqual(result["matches"][0]["location"], "首层左侧")
             drawing = document.inline_shapes[0]._inline.graphic.graphicData.pic.blipFill.blip
             with Image.open(io.BytesIO(document.part.related_parts[drawing.embed].blob)) as image:
-                self.assertEqual(image.getpixel((image.width // 2, image.height // 2)), (0, 0, 0))
-                self.assertIn((211, 33, 45), image.get_flattened_data())
+                self.assertEqual(image.getpixel((round(image.width * .27), round(image.height * .35))), (0, 0, 0))
+                self.assertIn((234, 23, 28), image.get_flattened_data())
             preview = lookup.preview_match(job, 0, job / "分包一.zip")
             self.assertTrue(preview.read_bytes().startswith(b"%PDF"))
             with self.assertRaises(ValueError):
@@ -379,10 +463,8 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertEqual(result["status"], "completed")
             self.assertEqual(result["matches"], [])
             self.assertEqual(result["counts"]["sheets"], 1)
-            doc = Document(job / result["artifacts"][0])
-            self.assert_title_then_table(doc)
-            self.assertEqual(len(doc.tables[0].rows), 1)
-            self.assertFalse(doc.inline_shapes)
+            self.assertEqual(result["artifacts"], [])
+            self.assertEqual(result["counts"]["plans"], 0)
             state["scope"] = ["不存在的单体"]
             with self.assertRaisesRegex(ValueError, "没有已整理"):
                 lookup.lookup(job, state, config, lambda _: None)

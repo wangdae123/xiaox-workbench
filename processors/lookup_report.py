@@ -1,174 +1,63 @@
-"""Render small PDF regions and pair each marked image with editable Word text."""
+"""One marked floor plan per Word page, preserving the drawing's own labels."""
 from __future__ import annotations
 
-import re
 from pathlib import Path
 
 import pypdfium2 as pdfium
-from PIL import ImageDraw
+from PIL import Image, ImageDraw
 from docx import Document
-from docx.enum.table import WD_CELL_VERTICAL_ALIGNMENT
+from docx.enum.section import WD_ORIENT, WD_SECTION
 from docx.enum.text import WD_ALIGN_PARAGRAPH
-from docx.oxml import OxmlElement
-from docx.oxml.ns import qn
-from docx.shared import Inches, Pt, RGBColor
+from docx.shared import Mm, Pt
 
 
-class CropError(Exception):
+class RenderError(Exception):
     """One PDF page could not be rendered. Other drawings may still be usable."""
 
 
-def evidence_images(path: Path, page_number: int, hits: list[dict], folder: Path, offset: int) -> list[Path]:
+def marked_plan(path: Path, page_number: int, outlines: list, target: Path) -> None:
     try:
-        return _render_regions(path, page_number, hits, folder, offset)
-    except (pdfium.PdfiumError, ValueError, IndexError, OverflowError) as exc:
-        raise CropError from exc
-
-
-def _render_regions(path: Path, page_number: int, hits: list[dict], folder: Path, offset: int) -> list[Path]:
-    images = []
-    with pdfium.PdfDocument(path) as pdf:
-        page = pdf[page_number - 1]
-        width, height = page.get_size()
-        for index, hit in enumerate(hits, offset):
-            x, y, w, h = hit["box"]
-            x, y, w, h = x * width, y * height, w * width, h * height
-            # Crop in the displayed orientation. Both readers use the bottom left as origin.
-            label_height = max(mark[3] for mark in hit["marks"]) * height
-            area = min(width, max(w * 1.32, h * 1.85, label_height * 22, min(width, height) * 0.065))
-            aspect = 1.65 if len(hit["marks"]) > 1 else 1.96
-            tall = min(height, max(area / aspect, h * 1.45))
-            left = min(width - area, max(0, x + (w - area) / 2))
-            bottom = min(height - tall, max(0, y + (h - tall) / 2))
-            scale = min(12, 1120 / area)
-            crop = (left, bottom, max(0, width - left - area), max(0, height - bottom - tall))
-            bitmap = page.render(scale=scale, crop=crop)
+        with pdfium.PdfDocument(path) as pdf:
+            page = pdf[page_number - 1]
+            bitmap = page.render(scale=min(4., 5400 / max(page.get_size())))
             try:
                 image = bitmap.to_pil().convert("RGB")
             finally:
                 bitmap.close()
-            border = max(2, round(image.width / 240))
-            pad = border * 2
-            draw = ImageDraw.Draw(image)
-            for mx, my, mw, mh in hit["marks"]:
-                x0, x1 = (mx * width - left) * scale, ((mx + mw) * width - left) * scale
-                y0, y1 = (bottom + tall - (my + mh) * height) * scale, (bottom + tall - my * height) * scale
-                box = (max(0, x0 - pad), max(0, y0 - pad), min(image.width - 1, x1 + pad), min(image.height - 1, y1 + pad))
-                draw.rectangle(box, outline="#D3212D", width=border)
-            target = folder / f"region-{index}.png"
-            image.save(target)
-            images.append(target)
-    return images
+    except (pdfium.PdfiumError, ValueError, IndexError, OverflowError) as exc:
+        raise RenderError from exc
+
+    draw = ImageDraw.Draw(image)
+    stroke = max(3, round(max(image.size) / 480))
+    frames = set()
+    for outline in outlines:
+        # OCR and wall coordinates use the lower left. Images start at the top left.
+        points = tuple((round(x * (image.width - 1)), round((1-y) * (image.height - 1)))
+                       for x, y in outline)
+        frames.add(points + points[:1])
+    for color, width in (("white", stroke + 2), ("#EA171C", stroke)):
+        for polygon in frames:
+            draw.line(polygon, fill=color, width=width, joint="curve")
+    image.save(target, compress_level=3)
 
 
-def clean(value: str) -> str:
-    return re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f\ufffe\uffff]", "", value)
-
-
-def word_tag(parent, name, **attrs):
-    node = OxmlElement("w:" + name)
-    for key, value in attrs.items():
-        node.set(qn("w:" + key), str(value))
-    parent.append(node)
-    return node
-
-
-def prepare_document():
+def write_report(path: Path, images: list[Path]) -> None:
     document = Document()
-    section = document.sections[0]
-    section.page_width, section.page_height = Inches(8.5), Inches(11)
-    section.left_margin = section.right_margin = section.top_margin = section.bottom_margin = Inches(1)
-    for name, size in (("Normal", 12), ("Title", 18), ("Footer", 10)):
-        style = document.styles[name]
-        style.font.name = "Times New Roman"
-        style.font.size = Pt(size)
-        style.font.color.rgb = RGBColor(0, 0, 0)
-        fonts = style.element.rPr.rFonts
-        for key in list(fonts.attrib):
-            if "theme" in key.lower():
-                del fonts.attrib[key]
-        fonts.set(qn("w:eastAsia"), "Songti SC")
-        style.paragraph_format.space_before = Pt(0)
-        style.paragraph_format.space_after = Pt(6)
-        style.paragraph_format.line_spacing = 1.1
-        if name == "Title":
-            style.font.bold = True
-            style.paragraph_format.keep_with_next = True
-            for border in style.element.xpath("./w:pPr/w:pBdr"):
-                border.getparent().remove(border)
-    footer = section.footer.paragraphs[0]
-    footer.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    word_tag(footer._p, "fldSimple", instr="PAGE")
-    return document
-
-
-def results_table(document):
-    table = document.add_table(rows=1, cols=2)
-    table.autofit = False
-    widths = (Inches(2.37), Inches(4.13))
-    borders = word_tag(table._tbl.tblPr, "tblBorders")
-    for edge in ("top", "bottom", "left", "right", "insideH", "insideV"):
-        word_tag(borders, edge, val="single", sz=5, color="D9D9D9")
-    margins = word_tag(table._tbl.tblPr, "tblCellMar")
-    for edge in ("top", "bottom", "left", "right"):
-        word_tag(margins, edge, w=90, type="dxa")
-    row = table.rows[0]
-    word_tag(row._tr.get_or_add_trPr(), "tblHeader")
-    for i, cell in enumerate(row.cells):
-        table.columns[i].width = cell.width = widths[i]
-        word_tag(cell._tc.get_or_add_tcPr(), "shd", fill="E5EBF1")
-        para = cell.paragraphs[0]
-        para.paragraph_format.keep_with_next = True
-        para.paragraph_format.space_after = Pt(0)
-        para.add_run(("查找对象与图纸出处", "原图局部（红框标出对应文字）")[i]).bold = True
-    return table
-
-
-def append_record(table, number, entry, image):
-    row = table.add_row()
-    word_tag(row._tr.get_or_add_trPr(), "cantSplit")
-    left, right = row.cells
-    for i, cell in enumerate(row.cells):
-        cell.width = table.columns[i].width
-        cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
-    first = left.paragraphs[0]
-    first.paragraph_format.space_after = Pt(4)
-    first.add_run(f"{number:02d}  " + clean(entry["term"])).bold = True
-    location = left.add_paragraph()
-    location.add_run(clean(entry["location"])).bold = True
-    building = "  ".join(filter(None, [entry["building"], entry["discipline"]]))
-    page = f"第 {entry['page']} 页"
-    if entry["originalPage"]:
-        page += f"（原第 {entry['originalPage']} 页）"
-    name = re.sub(r"(?<=版)\s*\d+(?:\.\d+)?[KMG]B$", "", entry["title"], flags=re.I)
-    if len(name) >= 16:
-        name = re.sub(r"\s+(?=(?:变更-)?第\d+版$)", "\n", name)
-    evidence = entry["evidence"]
-    lines = [building, name, "  ".join(filter(None, [entry["code"], page]))]
-    if entry.get("related"):
-        lines.append("另见 " + "、".join(dict.fromkeys(entry["related"])))
-    if (entry["method"] == "文字层" or entry["term"] == "防火窗") and len(evidence) <= 40 and evidence != entry["term"]:
-        lines.append("图中文字“" + evidence + "”")
-    for value in lines:
-        if value:
-            p = left.add_paragraph()
-            p.paragraph_format.space_after = Pt(2)
-            p.add_run(clean(value)).font.size = Pt(10.5)
-    para = right.paragraphs[0]
-    para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    para.paragraph_format.space_after = Pt(0)
-    para.paragraph_format.line_spacing = 1
-    picture = para.add_run().add_picture(str(image), width=Inches(3.94))
-    if picture.height > Inches(2.45):
-        picture.width = int(picture.width * Inches(2.45) / picture.height)
-        picture.height = Inches(2.45)
-    picture._inline.docPr.set("descr", clean(f"{entry['term']}，{entry['title']}，{entry['location']}"))
-
-
-def write_report(path: Path, project: str, pairs: list[tuple]) -> None:
-    document = prepare_document()
-    document.add_heading(f"{clean(project)} 消防设备与特殊部位现场对照".strip(), 0)
-    table = results_table(document)
-    for number, (entry, image) in enumerate(pairs, 1):
-        append_record(table, number, entry, image)
+    style = document.styles["Normal"]
+    style.font.size = Pt(1)
+    style.paragraph_format.space_before = style.paragraph_format.space_after = Pt(0)
+    style.paragraph_format.line_spacing = 1.
+    for index, image in enumerate(images):
+        with Image.open(image) as picture:
+            w, h = picture.size
+        section = document.add_section(WD_SECTION.NEW_PAGE) if index else document.sections[0]
+        section.orientation = WD_ORIENT.LANDSCAPE if w > h else WD_ORIENT.PORTRAIT
+        section.page_width, section.page_height = (Mm(420), Mm(297)) if w > h else (Mm(297), Mm(420))
+        scale = min((section.page_width - Mm(14)) / w, (section.page_height - Mm(18)) / h)
+        section.left_margin = section.right_margin = Mm(7)
+        section.top_margin = int((section.page_height - h * scale) / 2) - Mm(1)
+        section.bottom_margin = Mm(6)
+        paragraph = document.add_paragraph()
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        paragraph.add_run().add_picture(str(image), width=int(w * scale), height=int(h * scale))
     document.save(path)

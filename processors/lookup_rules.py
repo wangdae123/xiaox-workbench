@@ -4,7 +4,9 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections import defaultdict
 from dataclasses import dataclass, field
+from statistics import median
 
 from drawing_geometry import center, enclosing
 
@@ -124,24 +126,34 @@ WINDOW_ID = re.compile(r"(?<![a-z])(?:[a-z]{0,3}c|w)[-—_]?\d{2,6}[a-z]?(?![a-z
 
 def window_schedule(page):
     lines = page.get("text", []) + page.get("ocr", [])
-    labels, codes = [], set()
+    labels, numbers, codes = [], [], set()
+    positive = False
     for line in lines:
         text = normalize(line["text"])
         if is_note(text) or re.search(r"如设|若设|当采用|未采用|无此窗|无此项|不含防火窗|不采用", text):
             continue
-        if re.search(PATTERNS[WINDOW], text):
-            labels.append(line)
+        tag = re.search(FC, text)
+        if tag or WINDOW_ID.fullmatch(text):
+            numbers.append((line, tag[0] if tag else text))
+        if tag or re.search(r"防火窗|防火玻璃窗", text):
+            positive = True
             codes.update(_window_id(m[0]) for m in WINDOW_ID.finditer(text))
-    for line in lines:
-        text = normalize(line["text"])
-        if not WINDOW_ID.fullmatch(text):
-            continue
-        mid = line["y"] + line["height"] / 2
-        for label in labels:
-            dy = abs(mid - label["y"] - label["height"] / 2)
-            if dy < .55 * max(line["height"], label["height"]) and abs(line["x"] - label["x"]) < .24:
-                codes.add(_window_id(text))
-    return bool(labels), codes
+            if not tag and not WINDOW_ID.search(text):
+                labels.append(line)
+    # On a sheet of window details several schedules can share the same
+    # baseline. Use the preceding code in this block, never every code in the row.
+    for label in labels:
+        candidates = []
+        for line, text in numbers:
+            dx = label["x"] - line["x"]
+            dy = abs(line["y"] + line["height"] / 2 - label["y"] - label["height"] / 2)
+            if dy < .55 * max(line["height"], label["height"]) and abs(dx) < .24:
+                candidates.append((dx < 0, abs(dx), text))
+        if candidates:
+            value = min(candidates)[2]
+            if WINDOW_ID.fullmatch(value):
+                codes.add(_window_id(value))
+    return positive, codes
 
 
 def window_match(text, approved):
@@ -173,6 +185,10 @@ def _room_labels(page):
     rooms = []
     for line in page.get("text", []) + page.get("ocr", []):
         name = normalize(line["text"])
+        if re.search(PATTERNS[GAS], name) and name.endswith("配电房"):
+            # Vision may combine a bottle annotation and room name in one line.
+            name = "配电房"
+            line = {**line, "text": name}
         if (not 2 <= len(name) <= 16 or is_note(name) or
                 not re.fullmatch(r"[\u4e00-\u9fff0-9a-z#()、-]*(?:电房|机房|室|间|库|库房|电所|设备房|电站|油房|气瓶房|钢瓶房|电池房|通信房|档案房|电源房|储瓶房)(?:[0-9a-z一二三]*|\([^)]+\))", name)
                 or re.search(r"卫生间|楼梯间|前室|茶水间|清洁间|洗手间|工具间|测试间|电梯厅", name)):
@@ -234,48 +250,106 @@ def _same_valve_location(first, second):
             and math.dist(first["focus"], second["focus"]) <= .008)
 
 
-def consolidate(matches, page, sheet, plan):
-    """Merge by the actual room label, not by the room name or page quadrant."""
+def _frame(box, dx, dy):
+    x, y, w, h = box
+    left, bottom = max(0., x - dx), max(0., y - dy)
+    right, top = min(1., x + w + dx), min(1., y + h + dy)
+    return [[left, bottom], [right, bottom], [right, top], [left, top]]
+
+
+def _mark_area(hit, region, plan, layout):
+    index = hit.pop("cell")
+    if index is not None:
+        outline = layout.outline(index)
+        # Valve pipes can form a cell narrower than the actual room label.
+        if hit["term"] == VALVE:
+            bounds = enclosing([[x, y, 0, 0] for x, y in outline])
+            if bounds[2] < hit["box"][2] * 1.3:
+                margin = min(hit["box"][3] * plan.height, 18)
+                outline = _frame(bounds, margin / plan.width, margin / plan.height)
+    else:
+        # If the walls cannot be traced, surround the cluster and room name
+        # together. Keep this uncertainty in the panel, outside the document.
+        window = hit["term"] == WINDOW
+        if not window:
+            hit["estimated"] = True
+        label_height = max(min(b[2] * plan.width, b[3] * plan.height) for b in hit["marks"])
+        margin = max(min(label_height, .025 * plan.height) * 3, min(plan.width, plan.height) * (.01 if window else .02))
+        outline = _frame(region, margin / plan.width, margin / plan.height)
+    hit["outline"] = outline
+    hit["box"] = enclosing([[x, y, 0, 0] for x, y in outline])
+
+
+def consolidate(matches, page, sheet, plan, layout=None):
+    """Assign equipment to enclosed rooms before grouping observations."""
     rooms = _room_labels(page) if any(m["term"] in (GAS, VALVE) for m in matches) else []
     valve_rooms = [(m["evidence"], m["box"]) for m in matches if m["term"] == VALVE
                    and m["hint"] != "说明或图表" and re.search(r"报警阀组?[间室房]", normalize(m["evidence"]))]
     groups = []
+    room_names = {}
+    if layout:
+        for name, box in rooms:
+            if (cell := layout.label_room(box)) is not None:
+                room_names.setdefault(cell, (name, box))
     for hit in matches:
         term, box = hit["term"], hit["box"]
         if hit["hint"] == "说明或图表":
             continue
         if term in PATTERNS and re.search(r"排烟井|风井|屋面板|顶部|控制室|疏散|配电箱|供电|管道|参见|设计|详图|大样|见图|引自|接至|穿过|通往|上方|下方", normalize(hit["evidence"])):
             continue
-        anchor = _closest_room(box, rooms, plan) if term == GAS else None
-        if term == VALVE:
-            anchor = _closest_room(box, valve_rooms, plan)
+        cell, point = None, center(box)
+        if layout and term != WINDOW:
+            cell, point = layout.locate(box, term in (GAS, VALVE))
+        anchor = None
+        if term in (GAS, VALVE):
+            if cell is not None and term == GAS:
+                anchor = room_names.get(cell)
+                if not anchor:
+                    anchor = next(((n, b) for n, b in rooms if layout.contains(cell, b)), None)
+            else:
+                names = rooms if term == GAS else valve_rooms
+                if cell is not None:
+                    names = [(n, b) for n, b in names if layout.label_room(b) == cell]
+                anchor = _closest_room([*point, 0, 0], names, plan)
+                if anchor and cell is None and layout:
+                    cell = layout.label_room(anchor[1])
         connected = []
         for group in groups:
             if term != group["term"]:
                 continue
-            if term in (GAS, VALVE) and anchor and group["anchor"] == anchor:
+            if cell is not None or group["cell"] is not None:
+                if cell == group["cell"]:
+                    connected.append(group)
+            elif term in (GAS, VALVE) and anchor and group["anchor"] == anchor:
                 connected.append(group)
             elif term == WINDOW and any(_continuous(box, old) for old in group["marks"]):
                 connected.append(group)
             elif term in (GAS, VALVE) and not anchor and not group["anchor"] and any(
-                    math.dist(center(box), center(old)) < .025 for old in group["marks"]):
+                    math.dist(point, old) < .025 for old in group["points"]):
                 connected.append(group)
         if not connected:
-            groups.append({**hit, "anchor": anchor, "marks": [box]})
+            groups.append({**hit, "anchor": anchor, "marks": [box], "cell": cell, "points": [point]})
             continue
         merged = connected[0]
         merged["marks"].append(box)
+        merged["points"].append(point)
         if "七氟丙烷" in hit["evidence"]:
             merged["evidence"] = hit["evidence"]
         for extra in connected[1:]:
             merged["marks"].extend(extra["marks"])
+            merged["points"].extend(extra["points"])
             groups.remove(extra)
     for hit in groups:
         anchor = hit.pop("anchor")
         room = anchor[0] if anchor and hit["term"] == GAS else ""
-        region = enclosing(hit["marks"] + ([anchor[1]] if anchor else []))
-        focus = anchor[1] if anchor else region
-        hit["box"] = region
+        points = hit.pop("points")
+        targets = [box if center(box) == point else [*point, 0, 0]
+                   for box, point in zip(hit["marks"], points, strict=True)]
+        region = enclosing(targets + ([anchor[1]] if anchor else []))
+        _mark_area(hit, region, plan, layout)
+        focus = region if hit["term"] == VALVE else hit["box"]
+        if anchor:
+            focus = anchor[1]
         hit["focus"] = center(focus)
         if hit["term"] == VALVE:
             hit["nearby"] = _nearby_rooms(hit["focus"], rooms, plan)
@@ -321,7 +395,7 @@ def combine_plans(pairs):
         # Prefer the sheet that explicitly labels the room over a valve callout.
         return floor_number(hit["floor"]) or 0, hit["term"] == VALVE and hit["hint"] != "房间定位"
 
-    for hit, image in sorted(pairs, key=priority):
+    for hit, source in sorted(pairs, key=priority):
         floor = floor_number(hit["floor"])
         for prev, _ in result:
             if (prev["term"] != hit["term"] or prev["building"] != hit["building"]
@@ -350,7 +424,71 @@ def combine_plans(pairs):
             prev.setdefault("related", []).append(hit["code"] or hit["title"])
             break
         else:
-            result.append((hit, image))
+            result.append((hit, source))
     for hit, _ in result:
         hit.pop("nearby", None)
     return result
+
+
+def landmarks(page, plan):
+    """Unique room labels in PDF points, excluding legends and title blocks."""
+    labels = {}
+    for name, box in _room_labels(page):
+        x, y = center(box)
+        if x < .05 or x > .92 or y < .10 or y > .95:
+            continue
+        key = normalize(name)
+        labels[key] = None if key in labels else (x * plan.width, y * plan.height)
+    return plan, {key: point for key, point in labels.items() if point}
+
+
+def _project(group, source, target):
+    """Only transfer outlines when dispersed room names verify a common translation."""
+    src, a = source
+    dest, b = target
+    keys = a.keys() & b.keys()
+    if len(keys) < 3:
+        return None
+    dx, dy = (median(b[k][i] - a[k][i] for k in keys) for i in (0, 1))
+    agreed = [a[k] for k in keys if math.dist((a[k][0] + dx, a[k][1] + dy), b[k]) <= 5]
+    if len(agreed) < max(3, .7 * len(keys)):
+        return None
+    xs, ys = zip(*agreed)
+    if min(max(xs) - min(xs), max(ys) - min(ys)) < .08 * min(src.width, src.height):
+        return None
+    frames = []
+    for hit in group:
+        x, y = center(hit["box"])
+        if min(math.dist((x * src.width, y * src.height), p) for p in agreed) > .25 * min(src.width, src.height):
+            return None
+        points = [[(u * src.width + dx) / dest.width, (v * src.height + dy) / dest.height]
+                  for u, v in hit["outline"]]
+        if not all(0 <= v <= 1 for point in points for v in point):
+            return None
+        frames.append(points)
+    return frames
+
+
+def plan_groups(pairs, references):
+    """Keep the original source for panel previews, even for transferred marks."""
+    pages = defaultdict(list)
+    for hit, path in pairs:
+        pages[path, hit["page"]].append(hit)
+    floors = defaultdict(list)
+    for key, group in sorted(pages.items(), key=lambda item: -len(item[1])):
+        first = group[0]
+        level = floor_number(first["floor"]) or first["floor"]
+        floor = first["building"], level
+        for target, hits, frames in floors[floor]:
+            if (not all(floor) or key[0] == target[0] or first["discipline"] == hits[0]["discipline"]
+                    or "、" in first["floor"]):
+                continue
+            projected = _project(group, references[key], references[target])
+            if projected:
+                hits.extend(group)
+                frames.extend(projected)
+                break
+        else:
+            floors[floor].append((key, group, [hit["outline"] for hit in group]))
+    for floor in sorted(floors, key=lambda item: (item[0], item[1] if isinstance(item[1], int) else 10000)):
+        yield from floors[floor]

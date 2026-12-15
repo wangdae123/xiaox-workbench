@@ -94,7 +94,7 @@ window.__ModuleLoader__.load({
       },
       lookup: {
         label: '设备与部位查找', nav: '图纸查找', action: '开始查找',
-        description: '按楼层和方位查找设备房、防火窗及气体灭火系统。', output: '可编辑的 Word 现场对照表（.docx）',
+        description: '在平面图上框出设备房、防火窗和气体灭火保护区域。', output: '已标框的平面图（.docx）',
       },
     };
     const navigation = { home: '首页', drawings: '图纸整理', equipment: '设备清单', lookup: '图纸查找', history: '批次记录', files: '文件管理' };
@@ -1217,7 +1217,7 @@ window.__ModuleLoader__.load({
           : null,
         job.counts ? h('div', { className: 'fc-counts' }, Object.entries(job.counts).map(([key, value]) => {
           const label = { source: '源文件', organized: '已整理', excluded: '剔除', failed: '处理失败', rows: '设备条目', quantity: '缺数量', date: '缺出厂日期', proof: '缺证明编号', certificate: '缺合格证',
-            sheets: '查阅图纸', pages: '读取页数', hits: '现场记录', unchecked: '需人工查阅' }[key];
+            sheets: '查阅图纸', pages: '读取页数', hits: '定位部位', plans: '标框图纸', estimated: '估算范围', unchecked: '需人工查阅' }[key];
           return h('span', { key }, `${label} ${value}`);
         })) : null,
         lookupEnabled && job.kind === 'drawings' && ['completed', 'partial'].includes(job.status) && job.artifacts?.some(path => path.endsWith('.zip'))
@@ -1226,12 +1226,13 @@ window.__ModuleLoader__.load({
           h('p', { className: 'fc-subtle' }, `查找「${job.terms.join('、')}」 · ${job.scope.join('、') || '全部已整理图纸'}`),
           job.sourcePartial ? h('p', { className: 'fc-warn' }, '来源批次仅部分完成，本次仅查阅已整理的图纸。') : null,
           job.progress ? h('p', { role: 'status' }, `正在读取 ${job.progress.index} / ${job.progress.total} · ${job.progress.title}`) : null,
-          job.matches?.length ? h('div', null,
-            h('p', { className: 'fc-subtle' }, `预览前 ${job.matches.length} 条记录。未确认北向时按图面上下左右定位。`),
+          job.counts?.estimated ? h('p', { className: 'fc-warn' }, '部分墙线不完整，已按标注估算范围，请对照原图确认。') : null,
+          job.matches?.length ? h('details', null,
+            h('summary', null, `查看来源图纸（前 ${job.matches.length} 处）`),
             table(['查找对象', '现场位置', '方位依据', '单体', '图号', '图名', '识别文字', '页码', '图纸'], job.matches.map((row, index) => [
-              row.term, row.location, row.direction || row.hint, row.building, [row.code, ...(row.related ?? [])].filter(Boolean).join('、'), row.title, row.evidence, row.page,
+              row.term, row.estimated ? row.location + '（范围估算）' : row.location, row.direction || row.hint, row.building, [row.code, ...(row.related ?? [])].filter(Boolean).join('、'), row.title, row.evidence, row.page,
               button('查看 PDF', () => action({ action: 'source', kind: 'lookup', id: job.id, index }, () => {}), { disabled: busy }),
-            ]))) : job.counts ? h('p', { className: 'fc-subtle' }, '本次未找到可列出的现场位置。请结合原图复核图形和编号。') : null,
+            ]))) : job.counts ? h('p', { className: 'fc-subtle' }, '没有可标框的位置，未生成 Word。请核对原图和查找条件。') : null,
           job.issues?.length ? h('details', null,
             h('summary', { className: 'fc-warn' }, `需人工查阅的图纸（${job.issues.length}）`),
             table(['单体', '图号', '图纸', '页码', '原因'], job.issues.map(row =>
@@ -1288,7 +1289,7 @@ window.__ModuleLoader__.load({
           h('label', { className: 'fc-input' }, '图纸范围（选填）',
             h('input', { type: 'text', value: scope, maxLength: 1000, disabled: busy,
               placeholder: '填写单体、专业、图名或图号，留空自动选图', onChange: event => updateDraft(page, { scope: event.target.value }) })),
-          h('p', { className: 'fc-subtle' }, '气体灭火查消防或消火栓平面图，同一房间只列一次。防火窗先核对门窗表或大样图。湿式报警阀、报警阀组等统一归入报警阀间。设备机房查建筑平面图，消防电梯机房重点查顶层、屋面和天面。多个筛选词用顿号分隔。'),
+          h('p', { className: 'fc-subtle' }, '气体灭火查消防或消火栓平面图，同一房间的多处气瓶只框一次。能对齐的同层图纸合并标框，Word 每页一张图。防火窗先核对门窗表或大样图。湿式报警阀、报警阀组等统一归入报警阀间。设备机房查建筑平面图，消防电梯机房重点查顶层、屋面和天面。多个筛选词用顿号分隔。'),
           h('div', { className: 'fc-actions' }, running ? h('p', { className: 'fc-subtle' }, '有批次正在处理') : null,
             button(operation.action, undefined, { type: 'submit', primary: true, disabled: busy || running || !selectedSource || !terms.trim() }))))
         : operation && h('section', { className: 'fc-card', 'aria-label': '新建批次' },

@@ -17,7 +17,7 @@ from pdf_reader import reader_command
 
 from drawing_geometry import plan_geometry
 from lookup_rules import (FIRE_LIFT, PATTERNS, ROOF_LEVEL, VALVE, WINDOW, WindowIndex, combine_plans,
-                          consolidate, is_note, is_schedule, is_window_table, lookup_terms, normalize,
+                          consolidate, is_note, is_schedule, is_window_table, landmarks, lookup_terms, normalize, plan_groups,
                           sheet_terms, top_floors, window_match)
 
 
@@ -176,13 +176,15 @@ def _load_sheet(detail, members, pdf):
 
 
 def lookup(job: Path, state: dict, config: dict, progress) -> dict:
-    from lookup_report import CropError, evidence_images, write_report
+    from lookup_report import RenderError, marked_plan, write_report
+    from room_geometry import room_layout
 
     terms = lookup_terms(state["terms"])
     rows = selected_rows(Path(config["manifest"]), state["scope"], terms)
     if not rows:
         raise ValueError("没有已整理且符合查找条件的图纸，请检查专业、图名和范围。")
-    hits, issues, images = [], [], []
+    observations, issues, images = [], [], []
+    references = {}
     scanned = 0
     schedules = defaultdict(WindowIndex)
     considered = 0
@@ -202,8 +204,8 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
                 if not targets:
                     continue
             considered += 1
-            progress({"index": index, "total": len(rows), "title": detail["title"], "hits": len(hits)})
-            pdf = scratch / "sheet.pdf"
+            progress({"index": index, "total": len(rows), "title": detail["title"], "hits": len(observations)})
+            pdf = scratch / f"sheet-{index}.pdf"
             try:
                 pages = _load_sheet(detail, members, pdf)
             except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
@@ -222,31 +224,45 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
                 if schedule:
                     gate.read(page, table, bool(issue))
                 candidates = page_hits(page, targets, detail["title"], gate.codes) if targets else []
-                matches = consolidate(candidates, page, entry, plan_geometry(pdf, page_number, page)) if candidates else []
-                if matches:
-                    try:
-                        images.extend(evidence_images(pdf, page_number, matches, scratch, len(images)))
-                    except CropError:
-                        issue = "检出文字但无法截取局部，请查看原图"
-                        matches = []
+                if candidates:
+                    plan = plan_geometry(pdf, page_number, page)
+                    needs_walls = any(c["term"] != WINDOW and c["hint"] != "说明或图表" for c in candidates)
+                    layout = room_layout(pdf, page_number) if needs_walls else None
+                    matches = consolidate(candidates, page, entry, plan, layout)
+                    if matches:
+                        references[pdf, page_number] = landmarks(page, plan)
+                    observations.extend(({**entry, **match}, pdf) for match in matches)
+                    del layout
                 scanned += 1
-                hits.extend({**entry, **match} for match in matches)
                 if issue:
                     issues.append({**entry, "issue": issue})
+            if not observations or observations[-1][1] != pdf:
+                pdf.unlink(missing_ok=True)
         if not scanned:
             raise ValueError("没有可读取的 PDF。" + issues[0]["issue"])
         directory = job / "04_drawing_lookup" / "output"
         directory.mkdir(parents=True, exist_ok=True)
         filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", state["project"])
-        report = directory / f"{filename}_消防设备与特殊部位现场对照.docx"
-        pairs = combine_plans(zip(hits, images, strict=True))
-        pairs.sort(key=lambda pair: (terms.index(pair[0]["term"]), pair[0]["building"]))
-        hits = [hit for hit, _ in pairs]
-        write_report(report, state["project"], pairs)
+        report = directory / f"{filename}_消防设备与特殊部位平面图.docx"
+        # Deduplicate first so a second copy of a plan never gets its own image
+        # solely for a location already shown elsewhere.
+        hits = []
+        for (pdf, number), group, frames in plan_groups(combine_plans(observations), references):
+            image = scratch / f"plan-{len(images)}.png"
+            try:
+                marked_plan(pdf, number, frames, image)
+            except RenderError:
+                issues.append({**group[0], "issue": "无法生成标框平面图，请查看原图"})
+                continue
+            images.append(image)
+            hits.extend(group)
+        if images:
+            write_report(report, images)
     return {"status": "partial" if issues or state.get("sourcePartial") else "completed", "progress": None,
             "terms": terms, "issues": issues,
-            "counts": {"sheets": considered, "pages": scanned, "hits": len(hits), "unchecked": len(issues)},
-            "matches": hits[:50], "artifacts": [report.relative_to(job).as_posix()]}
+            "counts": {"sheets": considered, "pages": scanned, "hits": len(hits), "plans": len(images),
+                       "estimated": sum(bool(hit.get("estimated")) for hit in hits), "unchecked": len(issues)},
+            "matches": hits[:50], "artifacts": [report.relative_to(job).as_posix()] if images else []}
 
 
 def preview_match(job: Path, index: int, archive: Path) -> Path:
