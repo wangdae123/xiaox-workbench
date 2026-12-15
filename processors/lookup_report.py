@@ -2,14 +2,16 @@
 from __future__ import annotations
 
 import re
+import shutil
 import tempfile
 import zipfile
 from collections import defaultdict
 from pathlib import Path
 
-from pypdf import PdfWriter
+from pypdf import PdfReader, PdfWriter
 from pypdf.errors import PyPdfError
-from pypdf.generic import ArrayObject, DecodedStreamObject, NameObject, NullObject
+from pypdf.generic import (ArrayObject, DecodedStreamObject, DictionaryObject,
+                           NameObject, NullObject, NumberObject)
 
 
 def _frame_commands(page, outlines):
@@ -51,9 +53,43 @@ def _frame_commands(page, outlines):
     return ("\n".join(commands) + "\n").encode("ascii")
 
 
+def _save_copy(reader, writer, target):
+    # PDFKit can fail to follow /Prev when a new xref stream points to
+    # a classic xref table. Match the original revision's index format.
+    previous = reader._startxref
+    reader.stream.seek(previous)
+    if reader.stream.read(4) != b"xref":
+        writer.write(target)
+        return
+    reader.stream.seek(0)
+    with target.open("wb") as out:
+        shutil.copyfileobj(reader.stream, out)
+        out.write(b"\n")
+        entries = []
+        for ref in writer.list_objects_in_increment():
+            entries.append((ref.idnum, ref.generation, out.tell()))
+            out.write(f"{ref.idnum} {ref.generation} obj\n".encode("ascii"))
+            ref.get_object().write_to_stream(out)
+            out.write(b"\nendobj\n")
+        offset = out.tell()
+        out.write(b"xref\n")
+        for number, generation, position in sorted(entries):
+            out.write(f"{number} 1\n{position:010d} {generation:05d} n \n".encode("ascii"))
+        trailer = DictionaryObject({NameObject(k): reader.trailer.raw_get(k)
+                                    for k in ("/Root", "/Info", "/ID") if k in reader.trailer})
+        trailer[NameObject("/Size")] = NumberObject(max(reader.trailer["/Size"], max(entries)[0] + 1))
+        trailer[NameObject("/Prev")] = NumberObject(previous)
+        out.write(b"trailer\n")
+        trailer.write_to_stream(out)
+        out.write(f"\nstartxref\n{offset}\n%%EOF\n".encode("ascii"))
+
+
 def mark_pdf(source: Path, target: Path, pages: dict) -> None:
     """Keep original streams, text, fonts and untouched pages in the PDF."""
-    writer = PdfWriter(source, incremental=True)
+    reader = PdfReader(source)
+    if reader.is_encrypted:
+        raise ValueError("加密 PDF 不支持增量写入")
+    writer = PdfWriter(reader, incremental=True)
     try:
         def stream(data):
             obj = DecodedStreamObject()
@@ -77,7 +113,7 @@ def mark_pdf(source: Path, target: Path, pages: dict) -> None:
                 commands = b"\nQ\n" + commands
             streams.append(stream(commands))
             page[key] = streams
-        writer.write(target)
+        _save_copy(reader, writer, target)
     finally:
         writer.close()
 

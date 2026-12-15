@@ -495,6 +495,8 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertEqual(src.read_bytes(), raw)
             self.assertTrue(dst.read_bytes().startswith(raw))
             result = PdfReader(dst)
+            self.assertEqual(dst.read_bytes()[result._startxref:][:4], b"xref")
+            self.assertEqual(result.trailer["/Prev"], PdfReader(src)._startxref)
             for i, page in enumerate(result.pages):
                 self.assertEqual(page.rotation, 90*i)
                 self.assertEqual(list(page.cropbox), [60, 40, 700, 440])
@@ -506,6 +508,23 @@ class DrawingLookupTest(unittest.TestCase):
                 x, y = round(.12 * image.width), round(.30 * image.height)
                 self.assertIn((234, 23, 28), [image.getpixel((x+d, y)) for d in (-1, 0, 1)])
                 self.assertEqual(image.getpixel((round(.2*image.width), y)), (255, 255, 255))
+
+    def test_stream_index_is_preserved_for_stream_based_source(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            original, revised, marked = (root / n for n in ("original.pdf", "revision.pdf", "marked.pdf"))
+            writer = PdfWriter()
+            writer.add_blank_page(width=400, height=600)
+            writer.write(original)
+            update = PdfWriter(original, incremental=True)
+            update.add_metadata({"/Title": "Building B"})
+            update.write(revised)
+            mark_pdf(revised, marked, {1: [[[.1, .2], [.4, .2], [.4, .6], [.1, .6]]]})
+            doc = PdfReader(marked)
+            self.assertTrue(marked.read_bytes().startswith(revised.read_bytes()))
+            self.assertEqual(doc.metadata.title, "Building B")
+            self.assertIn(b"/Type /XRef", marked.read_bytes()[doc._startxref:])
+            self.assertIn((234, 23, 28), self.render(marked.read_bytes()).get_flattened_data())
 
     def test_bundle_skips_bad_source_and_sanitizes_archive_paths(self):
         with tempfile.TemporaryDirectory() as directory:
