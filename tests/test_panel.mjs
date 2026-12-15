@@ -304,7 +304,7 @@ test('only the Mac overview enables lookup and preselects the fire elevator room
   assert.equal(homeLookup(), undefined);
   overview.drawingBatches = [];
   await refresh();
-  assert.ok(find(homeLookup(), node => node.type === 'p' && node.children.some(text => text.includes('在平面图上框出'))));
+  assert.ok(find(homeLookup(), node => node.type === 'p' && node.children.some(text => text.includes('在平面图上框出') && text.includes('打包下载 PDF 副本'))));
   button('图纸查找').props.onClick();
   for (const room of ['消防电梯机房', '报警阀间']) {
     const option = find(render(), node => node.type === 'label' && node.children.includes(room));

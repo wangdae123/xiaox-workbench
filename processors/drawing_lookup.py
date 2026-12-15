@@ -176,14 +176,14 @@ def _load_sheet(detail, members, pdf):
 
 
 def lookup(job: Path, state: dict, config: dict, progress) -> dict:
-    from lookup_report import RenderError, marked_plan, write_report
+    from lookup_report import write_bundle
     from room_geometry import room_layout
 
     terms = lookup_terms(state["terms"])
     rows = selected_rows(Path(config["manifest"]), state["scope"], terms)
     if not rows:
         raise ValueError("没有已整理且符合查找条件的图纸，请检查专业、图名和范围。")
-    observations, issues, images = [], [], []
+    observations, issues = [], []
     references = {}
     scanned = 0
     schedules = defaultdict(WindowIndex)
@@ -243,26 +243,14 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
         directory = job / "04_drawing_lookup" / "output"
         directory.mkdir(parents=True, exist_ok=True)
         filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", state["project"])
-        report = directory / f"{filename}_消防设备与特殊部位平面图.docx"
-        # Deduplicate first so a second copy of a plan never gets its own image
-        # solely for a location already shown elsewhere.
-        hits = []
-        for (pdf, number), group, frames in plan_groups(combine_plans(observations), references):
-            image = scratch / f"plan-{len(images)}.png"
-            try:
-                marked_plan(pdf, number, frames, image)
-            except RenderError:
-                issues.append({**group[0], "issue": "无法生成标框平面图，请查看原图"})
-                continue
-            images.append(image)
-            hits.extend(group)
-        if images:
-            write_report(report, images)
+        bundle = directory / f"{filename}_消防设备与特殊部位标框图纸.zip"
+        groups = plan_groups(combine_plans(observations), references)
+        hits, plans = write_bundle(bundle, groups, issues)
     return {"status": "partial" if issues or state.get("sourcePartial") else "completed", "progress": None,
             "terms": terms, "issues": issues,
-            "counts": {"sheets": considered, "pages": scanned, "hits": len(hits), "plans": len(images),
+            "counts": {"sheets": considered, "pages": scanned, "hits": len(hits), "plans": plans,
                        "estimated": sum(bool(hit.get("estimated")) for hit in hits), "unchecked": len(issues)},
-            "matches": hits[:50], "artifacts": [report.relative_to(job).as_posix()] if images else []}
+            "matches": hits[:50], "artifacts": [bundle.relative_to(job).as_posix()] if plans else []}
 
 
 def preview_match(job: Path, index: int, archive: Path) -> Path:

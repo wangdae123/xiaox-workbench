@@ -11,7 +11,9 @@ from unittest.mock import patch
 if sys.platform == "win32":
     raise unittest.SkipTest("图纸查找仅在 Mac 版提供")
 
-from docx import Document
+import pypdfium2 as pdfium
+from pypdf import PdfReader, PdfWriter
+from pypdf.generic import DecodedStreamObject, NameObject, RectangleObject
 from PIL import Image, ImageDraw
 
 import drawing_lookup as lookup
@@ -19,6 +21,7 @@ from drawing_geometry import Plan, plan_geometry
 from lookup_rules import (FIRE_LIFT, GAS, PUMP, VALVE, WINDOW, combine_plans, consolidate,
                           landmarks, plan_groups, sheet_terms, window_schedule)
 from room_geometry import Linework, room_layout
+from lookup_report import mark_pdf, write_bundle
 from workbench import run
 
 
@@ -157,15 +160,24 @@ class DrawingLookupTest(unittest.TestCase):
                 result = lookup.lookup(job, state, config, lambda _: None)
             self.assertEqual(result["terms"], [VALVE])
             self.assertEqual([m["term"] for m in result["matches"]], [VALVE])
-            doc = Document(job / result["artifacts"][0])
-            self.assertEqual(len(doc.inline_shapes), 1)
-            self.assert_only_plans(doc)
+            self.assertEqual(len(self.plans(job, result)), 1)
 
-    def assert_only_plans(self, document):
-        self.assertFalse(document.tables)
-        self.assertFalse(any(p.text for p in document.paragraphs))
-        self.assertFalse(document.element.body.xpath(".//w:t"))
-        self.assertEqual(len(document.sections), len(document.inline_shapes))
+    def plans(self, job, result):
+        filename, = result["artifacts"]
+        self.assertTrue(filename.endswith(".zip"))
+        with zipfile.ZipFile(job / filename) as bundle:
+            self.assertIsNone(bundle.testzip())
+            self.assertTrue(all(n.endswith("_标框.pdf") for n in bundle.namelist()))
+            self.assertEqual(len(set(bundle.namelist())), result["counts"]["plans"])
+            return {name: bundle.read(name) for name in bundle.namelist()}
+
+    def render(self, raw, number=1):
+        with pdfium.PdfDocument(raw) as pdf:
+            bitmap = pdf[number-1].render(scale=2.)
+            try:
+                return bitmap.to_pil().convert("RGB")
+            finally:
+                bitmap.close()
 
     def test_fire_lift_roof_and_highest_plan_per_building_before_scope(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -191,7 +203,7 @@ class DrawingLookupTest(unittest.TestCase):
             filtered = lookup.selected_rows(path, ["A二层.pdf"], [FIRE_LIFT, PUMP])
             self.assertEqual(filtered[0][2], [PUMP])
 
-    def test_fire_lift_word_skips_generic_lifts_and_prioritizes_top_floor(self):
+    def test_fire_lift_pdf_skips_generic_lifts_and_prioritizes_top_floor(self):
         with tempfile.TemporaryDirectory() as directory:
             job = Path(directory)
             config, state = self.make_fixture(job)
@@ -205,9 +217,7 @@ class DrawingLookupTest(unittest.TestCase):
                 result = lookup.lookup(job, state, config, lambda _: None)
             reader.assert_called_once()
             self.assertEqual(result["counts"]["hits"], 1)
-            doc = Document(job / result["artifacts"][0])
-            self.assertEqual(len(doc.inline_shapes), 1)
-            self.assert_only_plans(doc)
+            self.assertEqual(len(self.plans(job, result)), 1)
             self.assertEqual(result["matches"][0]["location"], "二层西北侧")
             self.assertEqual(result["matches"][0]["term"], FIRE_LIFT)
 
@@ -292,11 +302,9 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertAlmostEqual(gas[0]["box"][3], 320/500, delta=.02)
             self.assertEqual(result["counts"]["estimated"], 0)
             self.assertEqual(result["counts"]["plans"], 1)
-            doc = Document(job / result["artifacts"][0])
-            self.assert_only_plans(doc)
-            self.assertEqual(len(doc.inline_shapes), 1)
-            blip = doc.inline_shapes[0]._inline.graphic.graphicData.pic.blipFill.blip
-            with Image.open(io.BytesIO(doc.part.related_parts[blip.embed].blob)) as image:
+            plans = self.plans(job, result)
+            self.assertEqual(list(plans), ["建筑/首层_标框.pdf"])
+            with self.render(plans["建筑/首层_标框.pdf"]) as image:
                 red = (234, 23, 28)
                 for x in (.19, .50, .765):
                     self.assertTrue(any(image.getpixel((round((x+dx/800)*image.width), image.height//2)) == red
@@ -404,7 +412,7 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertEqual(result["counts"], {"sheets": 8, "pages": 8, "hits": 4, "plans": 4, "estimated": 0, "unchecked": 1})
             self.assertEqual([m["building"] for m in result["matches"]], list("BCDE"))
             self.assertEqual([m["evidence"] for m in result["matches"]], ["C1515", "FC-1122", "防火窗", "FC1122"])
-            self.assertEqual(len(Document(job / result["artifacts"][0]).inline_shapes), 4)
+            self.assertEqual(len(self.plans(job, result)), 4)
 
     def test_negative_table_suppresses_window_but_keeps_room_on_same_page(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -420,10 +428,9 @@ class DrawingLookupTest(unittest.TestCase):
             with patch.object(lookup, "read_pages", side_effect=pages):
                 result = lookup.lookup(job, state, config, lambda _: None)
             self.assertEqual([m["term"] for m in result["matches"]], [PUMP])
-            document = Document(job / result["artifacts"][0])
-            self.assertNotIn(WINDOW, "".join(p.text for p in document.paragraphs))
+            self.assertEqual(list(self.plans(job, result)), ["建筑/首层_标框.pdf"])
 
-    def test_word_with_whole_drawings_multiple_zips_and_pages(self):
+    def test_marked_pdfs_from_multiple_zips_preserve_unmarked_pages(self):
         with tempfile.TemporaryDirectory() as directory:
             job = Path(directory).resolve()
             config, _ = self.make_fixture(job)
@@ -436,21 +443,87 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertEqual(result["counts"], {"sheets": 4, "pages": 4, "hits": 2, "plans": 2, "estimated": 2, "unchecked": 3})
             self.assertEqual(result["matches"][-1]["page"], 2)
             self.assertEqual(len(result["artifacts"]), 1)
-            document = Document(job / result["artifacts"][0])
-            self.assertEqual(len(document.inline_shapes), 2)
-            self.assert_only_plans(document)
+            plans = self.plans(job, result)
+            self.assertEqual(list(plans), ["建筑/首层_标框.pdf", "建筑/二层_标框.pdf"])
             self.assertEqual(len(result["issues"]), 3)
             self.assertTrue(all(item["member"] and item["issue"] for item in result["issues"]))
             self.assertEqual(result["matches"][0]["term"], PUMP)
             self.assertEqual(result["matches"][0]["location"], "首层左侧")
-            drawing = document.inline_shapes[0]._inline.graphic.graphicData.pic.blipFill.blip
-            with Image.open(io.BytesIO(document.part.related_parts[drawing.embed].blob)) as image:
-                self.assertEqual(image.getpixel((round(image.width * .27), round(image.height * .35))), (0, 0, 0))
-                self.assertIn((234, 23, 28), image.get_flattened_data())
+            for index, (name, marked) in enumerate(plans.items(), 1):
+                with zipfile.ZipFile(config["archives"][index-1]) as archive:
+                    original = archive.read(name.replace("_标框", ""))
+                self.assertTrue(marked.startswith(original))
+                self.assertEqual(len(PdfReader(io.BytesIO(marked)).pages), 2)
+                self.assertEqual(self.render(marked, 3-index).tobytes(), self.render(original, 3-index).tobytes())
+                self.assertIn((234, 23, 28), self.render(marked, index).get_flattened_data())
             preview = lookup.preview_match(job, 0, job / "分包一.zip")
             self.assertTrue(preview.read_bytes().startswith(b"%PDF"))
             with self.assertRaises(ValueError):
                 lookup.preview_match(job, -1, job / "分包一.zip")
+
+    def test_one_multipage_pdf_keeps_all_marks_in_one_copy(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            config, state = self.make_fixture(job)
+            state.update(scope=["首层"], terms=[PUMP, VALVE])
+            source = Path(config["archives"][0])
+            before = source.read_bytes()
+            pages = [{"ocr": [line("消防水泵房")]}, {"ocr": [line("报警阀间", .62)]}]
+            with patch.object(lookup, "read_pages", return_value=pages):
+                result = lookup.lookup(job, state, config, lambda _: None)
+            self.assertEqual(source.read_bytes(), before)
+            self.assertEqual(result["counts"]["hits"], 2)
+            marked, = self.plans(job, result).values()
+            for number in (1, 2):
+                self.assertIn((234, 23, 28), self.render(marked, number).get_flattened_data())
+
+    def test_vector_overlay_respects_rotation_crop_and_old_graphics_state(self):
+        with tempfile.TemporaryDirectory() as directory:
+            src, dst = (Path(directory) / name for name in ("src.pdf", "marked.pdf"))
+            writer = PdfWriter()
+            for angle in (0, 90, 180, 270):
+                page = writer.add_blank_page(width=800, height=500)
+                page.cropbox = RectangleObject([60, 40, 700, 440])
+                page.rotate(angle)
+                path = DecodedStreamObject()
+                path.set_data(b"10 10 600 400 re S 2 0 0 2 200 50 cm")
+                page[NameObject("/Contents")] = writer._add_object(path)
+            writer.write(src)
+            raw = src.read_bytes()
+            outline = [[.12, .6], [.27, .6], [.27, .8], [.12, .8]]
+            mark_pdf(src, dst, {i: [outline, outline] for i in range(1, 5)})
+            self.assertEqual(src.read_bytes(), raw)
+            self.assertTrue(dst.read_bytes().startswith(raw))
+            result = PdfReader(dst)
+            for i, page in enumerate(result.pages):
+                self.assertEqual(page.rotation, 90*i)
+                self.assertEqual(list(page.cropbox), [60, 40, 700, 440])
+                self.assertEqual(len(page.images), 0)
+                data = page.get_contents().get_data()
+                self.assertIn(b"10 10 600 400 re S", data)
+                self.assertEqual(data.count(b"\ns\n"), 1)
+                image = self.render(dst.read_bytes(), i+1)
+                x, y = round(.12 * image.width), round(.30 * image.height)
+                self.assertIn((234, 23, 28), [image.getpixel((x+d, y)) for d in (-1, 0, 1)])
+                self.assertEqual(image.getpixel((round(.2*image.width), y)), (255, 255, 255))
+
+    def test_bundle_skips_bad_source_and_sanitizes_archive_paths(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            pages = []
+            for i, name in enumerate(["../建筑/首层.pdf", "/建筑/首层.pdf", "坏图.pdf"]):
+                pdf = root / f"{i}.pdf"
+                if i < 2:
+                    Image.new("RGB", (100, 100), "white").save(pdf)
+                else:
+                    pdf.write_bytes(b"Not a PDF")
+                pages.append(((pdf, 1), [{"member": name}], [[[.1, .1], [.5, .1], [.5, .5], [.1, .5]]]))
+            issues = []
+            target = root / "result.zip"
+            included, count = write_bundle(target, pages, issues)
+            self.assertEqual((len(included), count, len(issues)), (2, 2, 1))
+            with zipfile.ZipFile(target) as output:
+                self.assertEqual(output.namelist(), ["建筑/首层_标框.pdf", "建筑/首层_标框_2.pdf"])
 
     def test_scope_and_no_hits(self):
         with tempfile.TemporaryDirectory() as directory:
