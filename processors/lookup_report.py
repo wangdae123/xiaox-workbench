@@ -78,7 +78,7 @@ def prepare_document():
     section = document.sections[0]
     section.page_width, section.page_height = Inches(8.5), Inches(11)
     section.left_margin = section.right_margin = section.top_margin = section.bottom_margin = Inches(1)
-    for name, size in (("Normal", 12), ("Title", 18), ("Heading 1", 15), ("Footer", 10)):
+    for name, size in (("Normal", 12), ("Title", 18), ("Footer", 10)):
         style = document.styles[name]
         style.font.name = "Times New Roman"
         style.font.size = Pt(size)
@@ -88,10 +88,10 @@ def prepare_document():
             if "theme" in key.lower():
                 del fonts.attrib[key]
         fonts.set(qn("w:eastAsia"), "Songti SC")
-        style.paragraph_format.space_before = Pt(10 if name == "Heading 1" else 0)
+        style.paragraph_format.space_before = Pt(0)
         style.paragraph_format.space_after = Pt(6)
         style.paragraph_format.line_spacing = 1.1
-        if name in ("Heading 1", "Title"):
+        if name == "Title":
             style.font.bold = True
             style.paragraph_format.keep_with_next = True
             for border in style.element.xpath("./w:pPr/w:pBdr"):
@@ -141,6 +141,8 @@ def append_record(table, number, entry, image):
     if entry["originalPage"]:
         page += f"（原第 {entry['originalPage']} 页）"
     name = re.sub(r"(?<=版)\s*\d+(?:\.\d+)?[KMG]B$", "", entry["title"], flags=re.I)
+    if len(name) >= 16:
+        name = re.sub(r"\s+(?=(?:变更-)?第\d+版$)", "\n", name)
     evidence = entry["evidence"]
     lines = [building, name, "  ".join(filter(None, [entry["code"], page]))]
     if entry.get("related"):
@@ -163,32 +165,10 @@ def append_record(table, number, entry, image):
     picture._inline.docPr.set("descr", clean(f"{entry['term']}，{entry['title']}，{entry['location']}"))
 
 
-def write_report(path: Path, state: dict, pairs: list[tuple], log: list[dict]) -> None:
+def write_report(path: Path, project: str, pairs: list[tuple]) -> None:
     document = prepare_document()
-    document.add_heading("消防设备与特殊部位现场对照", 0)
-    project = clean(state["project"])
-    document.add_paragraph(project).runs[0].bold = True
-    scope = clean("、".join(state["scope"]))
-    files = len({entry["member"] for entry in log})
-    scope_text = f"按“{scope}”筛选，" if scope else ""
-    document.add_paragraph(f"本次{scope_text}查阅 {files} 份图纸。方位按指北针判断，无法确认北向时按图面上下左右描述。同一房间的气体灭火装置合并列出。")
-    if state.get("sourcePartial"):
-        document.add_paragraph("来源批次仅部分完成，本次只查阅已整理的图纸。")
-    found = {hit["term"] for hit, _ in pairs}
-    missing = [term for term in state["terms"] if term not in found]
-    if missing:
-        document.add_paragraph(clean("、".join(missing)) + "未找到可定位的文字标注，请复查图例和编号。")
-    if pairs:
-        document.add_heading("现场位置", level=1)
-        table = results_table(document)
-    elif not missing:
-        document.add_paragraph("本次查阅范围内没有需要列出的现场位置。")
+    document.add_heading(f"{clean(project)} 消防设备与特殊部位现场对照".strip(), 0)
+    table = results_table(document)
     for number, (entry, image) in enumerate(pairs, 1):
         append_record(table, number, entry, image)
-    issues = [item for item in log if item["issue"]]
-    if issues:
-        document.add_heading("需人工查阅的图纸", level=1)
-        for item in issues:
-            page = f"第 {item['page']} 页" if item.get("page") else ""
-            document.add_paragraph(clean("  ".join(filter(None, (item["member"], page, item["issue"])))))
     document.save(path)

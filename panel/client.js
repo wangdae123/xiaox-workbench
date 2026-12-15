@@ -104,7 +104,7 @@ window.__ModuleLoader__.load({
     };
     const active = new Set(['copying', 'running', 'exporting']);
     const equipmentFields = ['系统', '设备名称', '数量', '出厂日期', '型号 / 厂家', '证明文件', '合格证'];
-    const lookupTargets = ['气体灭火系统', '防火窗', '消防水泵房', '排烟风机房', '送风机房', '加压送风机房', '补风机房', '消防电梯机房'];
+    const lookupTargets = ['气体灭火系统', '防火窗', '消防水泵房', '报警阀间', '排烟风机房', '送风机房', '加压送风机房', '补风机房', '消防电梯机房'];
     const drawingFields = ['判断单体', '判断专业', '整理图名', '整理图号', '命名依据', '原PDF页码', '状态', '说明'];
     const emptyDraft = { files: [], project: null };
     function suggestProject(files, kind) {
@@ -1232,7 +1232,11 @@ window.__ModuleLoader__.load({
               row.term, row.location, row.direction || row.hint, row.building, [row.code, ...(row.related ?? [])].filter(Boolean).join('、'), row.title, row.evidence, row.page,
               button('查看 PDF', () => action({ action: 'source', kind: 'lookup', id: job.id, index }, () => {}), { disabled: busy }),
             ]))) : job.counts ? h('p', { className: 'fc-subtle' }, '本次未找到可列出的现场位置。请结合原图复核图形和编号。') : null,
-          job.counts?.unchecked ? h('p', { className: 'fc-warn' }, '有图纸未能完整读取，详情见 Word 的「需人工查阅的图纸」。') : null) : null,
+          job.issues?.length ? h('details', null,
+            h('summary', { className: 'fc-warn' }, `需人工查阅的图纸（${job.issues.length}）`),
+            table(['单体', '图号', '图纸', '页码', '原因'], job.issues.map(row =>
+              [row.building, row.code, row.title || row.member, row.page ?? '', row.issue])))
+            : job.counts?.unchecked ? h('p', { className: 'fc-warn' }, '有图纸未能完整读取，请核对原图。') : null) : null,
         job.status === 'preview' && job.unknown?.length ? h('div', { className: 'fc-review' }, h('h3', null, '确认消防系统'),
           job.unknown.map(row => h('label', { key: row.id }, h('span', null, row.name, h('small', { className: 'fc-subtle' }, row.model ? ` · ${row.model}` : ''),
             h('br'), h('small', { className: 'fc-subtle' }, [row.source, row.system_hint].filter(Boolean).join(' · '))),
@@ -1284,7 +1288,7 @@ window.__ModuleLoader__.load({
           h('label', { className: 'fc-input' }, '图纸范围（选填）',
             h('input', { type: 'text', value: scope, maxLength: 1000, disabled: busy,
               placeholder: '填写单体、专业、图名或图号，留空自动选图', onChange: event => updateDraft(page, { scope: event.target.value }) })),
-          h('p', { className: 'fc-subtle' }, '气体灭火查消防或消火栓平面图，同一房间只列一次。防火窗先核对门窗表或大样图。设备机房查建筑平面图，消防电梯机房重点查顶层、屋面和天面。多个筛选词用顿号分隔。'),
+          h('p', { className: 'fc-subtle' }, '气体灭火查消防或消火栓平面图，同一房间只列一次。防火窗先核对门窗表或大样图。湿式报警阀、报警阀组等统一归入报警阀间。设备机房查建筑平面图，消防电梯机房重点查顶层、屋面和天面。多个筛选词用顿号分隔。'),
           h('div', { className: 'fc-actions' }, running ? h('p', { className: 'fc-subtle' }, '有批次正在处理') : null,
             button(operation.action, undefined, { type: 'submit', primary: true, disabled: busy || running || !selectedSource || !terms.trim() }))))
         : operation && h('section', { className: 'fc-card', 'aria-label': '新建批次' },

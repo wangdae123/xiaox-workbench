@@ -11,6 +11,7 @@ from drawing_geometry import center, enclosing
 GAS = "气体灭火系统"
 WINDOW = "防火窗"
 PUMP = "消防水泵房"
+VALVE = "报警阀间"
 FIRE_LIFT = "消防电梯机房"
 ROOF_LEVEL = r"屋(?:面|顶)层?|天面层?|(?<!吊)顶层|机房层"
 # Window IDs may have a rating before or after the number. A stray FC inside
@@ -20,17 +21,24 @@ PATTERNS = {
     GAS: r"气体灭火|气灭系统|七氟丙烷|七[气氟]丙[烷院]灭火|二氧化碳灭火|(?<![a-z])(?:ig-?(?:541|100|55|01)|fm-?200)(?!\d)",
     WINDOW: rf"防火窗|防火玻璃窗|{FC}",
     PUMP: r"消防(?:给水|供水|水)?泵房|消防水池(?:与|和|及|、)(?:消防)?水?泵房",
+    VALVE: r"(?:湿式|干式|雨淋|预作用|干湿式)?报警阀组?[间室房]?",
     "排烟风机房": r"排烟(?:兼排风|排风)?风?机房|排风兼排烟风?机房|排烟风机室",
     "送风机房": r"(?<!加压)(?<!正压)送风风?机[房室]",
     "加压送风机房": r"(?:加压|正压)(?:送风风?|风)机[房室]",
     "补风机房": r"补风风?机[房室]|补风间",
     FIRE_LIFT: r"(?<!非)(?:消防(?:员)?电?梯|消梯|消防兼客梯)(?:兼(?:客|货)梯)?(?:#?\d+#?)?机[房室]",
 }
-TRADITIONAL = str.maketrans("氣體滅統風機間煙壓級補電綜變", "气体灭统风机间烟压级补电综变")
+TRADITIONAL = str.maketrans("氣體滅統風機間煙壓級補電綜變報閥濕組", "气体灭统风机间烟压级补电综变报阀湿组")
 
 
 def normalize(text: str) -> str:
     return "".join(unicodedata.normalize("NFKC", text).casefold().translate(TRADITIONAL).split())
+
+
+def lookup_terms(terms):
+    """An additional keyword may be a synonym of a selected category."""
+    return list(dict.fromkeys(VALVE if re.fullmatch(PATTERNS[VALVE], normalize(term)) else term
+                              for term in terms))
 
 
 def is_window_table(sheet):
@@ -83,6 +91,10 @@ def sheet_terms(sheet, terms, highest=None):
                 result.append(term)
         elif term == WINDOW:
             if plan and discipline in ("建筑", "装修", "装饰"):
+                result.append(term)
+        elif term == VALVE:
+            if plan and (discipline in ("建筑", "装修", "装饰", "给排水", "消防") or
+                         re.search(r"喷淋|自喷|喷水|雨淋|消火栓|报警阀|消防平面", name)):
                 result.append(term)
         elif term == FIRE_LIFT:
             if discipline == "建筑" and plan and (re.search(ROOF_LEVEL, name) or
@@ -142,7 +154,6 @@ class WindowIndex:
     has_table: bool = False
     incomplete: bool = False
     table_hit: bool = False
-    detail_hit: bool = False
     codes: set[str] = field(default_factory=set)
 
     def read(self, page, table, incomplete):
@@ -151,8 +162,6 @@ class WindowIndex:
             self.has_table = True
             self.incomplete |= incomplete
             self.table_hit |= positive
-        else:
-            self.detail_hit |= positive
         self.codes.update(codes)
 
     @property
@@ -200,9 +209,36 @@ def _continuous(a, b):
              abs(y - v) <= min(.04, max(.013, (a[3] + b[3]) * 1.8))))
 
 
+def _nearby_rooms(focus, rooms, plan):
+    """Room offsets in PDF points survive changes of margins and page size."""
+    nearby = {}
+    for name, box in rooms:
+        key = normalize(name)
+        if "报警阀" in key:
+            continue
+        x, y = center(box)
+        dx, dy = (x - focus[0]) * plan.width, (y - focus[1]) * plan.height
+        if math.hypot(dx, dy) < .22 * min(plan.width, plan.height):
+            # Repeated names cannot serve as unique reference points.
+            nearby[key] = None if key in nearby else (dx, dy, box[3] * plan.height)
+    return {k: v for k, v in nearby.items() if v}
+
+
+def _same_valve_location(first, second):
+    a, b = first.get("nearby", {}), second.get("nearby", {})
+    shared = a.keys() & b.keys()
+    if len(shared) >= 2:
+        return sum(math.dist(a[k][:2], b[k][:2]) <= 1.8 * max(a[k][2], b[k][2])
+                   for k in shared) >= 2
+    return (first["direction"] == second["direction"] and first["side"] == second["side"]
+            and math.dist(first["focus"], second["focus"]) <= .008)
+
+
 def consolidate(matches, page, sheet, plan):
     """Merge by the actual room label, not by the room name or page quadrant."""
-    rooms = _room_labels(page) if any(m["term"] == GAS for m in matches) else []
+    rooms = _room_labels(page) if any(m["term"] in (GAS, VALVE) for m in matches) else []
+    valve_rooms = [(m["evidence"], m["box"]) for m in matches if m["term"] == VALVE
+                   and m["hint"] != "说明或图表" and re.search(r"报警阀组?[间室房]", normalize(m["evidence"]))]
     groups = []
     for hit in matches:
         term, box = hit["term"], hit["box"]
@@ -211,15 +247,17 @@ def consolidate(matches, page, sheet, plan):
         if term in PATTERNS and re.search(r"排烟井|风井|屋面板|顶部|控制室|疏散|配电箱|供电|管道|参见|设计|详图|大样|见图|引自|接至|穿过|通往|上方|下方", normalize(hit["evidence"])):
             continue
         anchor = _closest_room(box, rooms, plan) if term == GAS else None
+        if term == VALVE:
+            anchor = _closest_room(box, valve_rooms, plan)
         connected = []
         for group in groups:
             if term != group["term"]:
                 continue
-            if term == GAS and anchor and group["anchor"] == anchor:
+            if term in (GAS, VALVE) and anchor and group["anchor"] == anchor:
                 connected.append(group)
             elif term == WINDOW and any(_continuous(box, old) for old in group["marks"]):
                 connected.append(group)
-            elif term == GAS and not anchor and not group["anchor"] and any(
+            elif term in (GAS, VALVE) and not anchor and not group["anchor"] and any(
                     math.dist(center(box), center(old)) < .025 for old in group["marks"]):
                 connected.append(group)
         if not connected:
@@ -234,11 +272,13 @@ def consolidate(matches, page, sheet, plan):
             groups.remove(extra)
     for hit in groups:
         anchor = hit.pop("anchor")
-        room = anchor[0] if anchor else ""
+        room = anchor[0] if anchor and hit["term"] == GAS else ""
         region = enclosing(hit["marks"] + ([anchor[1]] if anchor else []))
         focus = anchor[1] if anchor else region
         hit["box"] = region
         hit["focus"] = center(focus)
+        if hit["term"] == VALVE:
+            hit["nearby"] = _nearby_rooms(hit["focus"], rooms, plan)
         hit["room"] = room
         hit["side"] = plan.sector(focus)
         hit["direction"] = "指北针" if plan.north is not None else "图面"
@@ -275,17 +315,27 @@ def floor_number(label):
 def combine_plans(pairs):
     """Collapse duplicate sheets and matching window stacks, preserving all drawing references."""
     result = []
-    for hit, image in sorted(pairs, key=lambda pair: floor_number(pair[0]["floor"]) or 0):
+
+    def priority(pair):
+        hit = pair[0]
+        # Prefer the sheet that explicitly labels the room over a valve callout.
+        return floor_number(hit["floor"]) or 0, hit["term"] == VALVE and hit["hint"] != "房间定位"
+
+    for hit, image in sorted(pairs, key=priority):
         floor = floor_number(hit["floor"])
         for prev, _ in result:
             if (prev["term"] != hit["term"] or prev["building"] != hit["building"]
-                    or not hit["floor"] or prev["member"] == hit["member"]
-                    or prev["side"] != hit["side"] or prev["direction"] != hit["direction"]):
+                    or not hit["floor"] or prev["member"] == hit["member"]):
                 continue
             prior = floor_number(prev.get("lastFloor", prev["floor"]))
             same = hit["floor"] == prev.get("lastFloor", prev["floor"]) or (floor is not None and prior == floor)
             gap = math.dist(prev["focus"], hit["focus"])
-            if hit["term"] == WINDOW:
+            if hit["term"] == VALVE:
+                if not same or not _same_valve_location(prev, hit):
+                    continue
+            elif prev["side"] != hit["side"] or prev["direction"] != hit["direction"]:
+                continue
+            elif hit["term"] == WINDOW:
                 consecutive = floor is not None and prior is not None and (floor - prior == 1 or (prior, floor) == (-1, 1))
                 if not (same or consecutive) or gap > .006 or normalize(hit["evidence"]) != normalize(prev["evidence"]):
                     continue
@@ -301,4 +351,6 @@ def combine_plans(pairs):
             break
         else:
             result.append((hit, image))
+    for hit, _ in result:
+        hit.pop("nearby", None)
     return result

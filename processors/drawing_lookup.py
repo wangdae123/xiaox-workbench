@@ -16,8 +16,8 @@ from pathlib import Path
 from pdf_reader import reader_command
 
 from drawing_geometry import plan_geometry
-from lookup_rules import (FIRE_LIFT, PATTERNS, ROOF_LEVEL, WINDOW, WindowIndex, combine_plans,
-                          consolidate, is_note, is_schedule, is_window_table, normalize,
+from lookup_rules import (FIRE_LIFT, PATTERNS, ROOF_LEVEL, VALVE, WINDOW, WindowIndex, combine_plans,
+                          consolidate, is_note, is_schedule, is_window_table, lookup_terms, normalize,
                           sheet_terms, top_floors, window_match)
 
 
@@ -97,19 +97,28 @@ def joined_labels(lines: list[dict], *, ocr=False):
         parts = [(lift_ocr(name), item) for name, item in parts]
     endings = [(name, item) for name, item in parts if name in {
         "泵房", "水泵房", "机房", "电梯机房", "风机房", "送风机房", "灭火系统", "防火窗", "灭火装置",
-    }]
+    } or re.fullmatch(r"(?:报警)?阀组?[间室房]?|间|组", name) or (ocr and name == "报警周")]
     for name, top in parts:
+        valve = re.fullmatch(r"(?:湿式|干式|雨淋|预作用)(?:报警阀?)?|报警阀?", name)
         if name not in {"消防", "消防水", "排烟", "排烟风", "送风", "补风", "正压", "加压", "加压送风", "正压送风",
-                        "消防电梯", "消防梯", "消梯", "消防员电梯", "气体", "七氟丙烷", "甲级", "乙级", "丙级"}:
+                        "消防电梯", "消防梯", "消梯", "消防员电梯", "气体", "七氟丙烷", "甲级", "乙级", "丙级"} and not valve:
             continue
         for suffix, bottom in endings:
+            combined = name + suffix
+            # Require the aligned wet-system label before correcting Vision's 周/阀 confusion.
+            if ocr and combined == "湿式报警周":
+                combined = "湿式报警阀"
+            if valve and not re.fullmatch(PATTERNS[VALVE], combined):
+                continue
+            if not valve and ("阀" in suffix or suffix in ("间", "组", "报警周")):
+                continue
             h = max(top["height"], bottom["height"])
             gap = top["y"] - bottom["y"] - bottom["height"]
             dx = abs(top["x"] + top["width"] / 2 - bottom["x"] - bottom["width"] / 2)
             if not (-.15 * h <= gap < 1.1 * h and dx < .35 * max(top["width"], bottom["width"])):
                 continue
             x = min(top["x"], bottom["x"])
-            yield {"text": name + suffix, "x": x, "y": bottom["y"],
+            yield {"text": combined, "x": x, "y": bottom["y"],
                    "width": max(top["x"] + top["width"], bottom["x"] + bottom["width"]) - x,
                    "height": top["height"] + gap + bottom["height"]}
 
@@ -121,7 +130,7 @@ def page_hits(page: dict, terms: list[str], drawing_title: str = "", window_code
     needles = {term: re.compile(PATTERNS.get(term, re.escape(normalize(term)))) for term in terms}
     for source, label in (("text", "文字层"), ("ocr", "OCR")):
         lines = page.get(source, [])
-        joined = list(joined_labels(lines, ocr=source == "ocr" and FIRE_LIFT in terms))
+        joined = list(joined_labels(lines, ocr=source == "ocr"))
         pressure = [part for part in joined if re.search(PATTERNS["加压送风机房"], part["text"])]
         for line in [*joined, *lines]:
             evidence = line["text"].strip()
@@ -130,6 +139,11 @@ def page_hits(page: dict, terms: list[str], drawing_title: str = "", window_code
                 candidate = re.sub(r"[()、/]", "", text) if term.endswith("机房") else text
                 if term == FIRE_LIFT and source == "ocr":
                     candidate = lift_ocr(candidate)
+                if term == VALVE:
+                    if source == "ocr":
+                        candidate = candidate.replace("湿式报警周", "湿式报警阀")
+                    if re.search(r"接自|接至|引自|通往|无.{0,4}报警阀|压力开关|信号反馈|阀前|阀后|报警阀的|报警阀应", candidate):
+                        continue
                 match = pattern.search(candidate)
                 if not match and not (term == WINDOW and window_match(text, window_codes)):
                     continue
@@ -164,13 +178,13 @@ def _load_sheet(detail, members, pdf):
 def lookup(job: Path, state: dict, config: dict, progress) -> dict:
     from lookup_report import CropError, evidence_images, write_report
 
-    rows = selected_rows(Path(config["manifest"]), state["scope"], state["terms"])
+    terms = lookup_terms(state["terms"])
+    rows = selected_rows(Path(config["manifest"]), state["scope"], terms)
     if not rows:
         raise ValueError("没有已整理且符合查找条件的图纸，请检查专业、图名和范围。")
-    hits, log, images = [], [], []
+    hits, issues, images = [], [], []
     scanned = 0
     schedules = defaultdict(WindowIndex)
-    searched = set()
     considered = 0
     with ExitStack() as stack:
         members = defaultdict(list)
@@ -188,7 +202,6 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
                 if not targets:
                     continue
             considered += 1
-            searched.update(targets)
             progress({"index": index, "total": len(rows), "title": detail["title"], "hits": len(hits)})
             pdf = scratch / "sheet.pdf"
             try:
@@ -197,7 +210,7 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
                 if table:
                     gate.read({}, table=True, incomplete=True)
                 issue = str(exc) if type(exc) is ValueError else "图面读取失败，请查看原图"
-                log.append({**detail, "issue": issue})
+                issues.append({**detail, "issue": issue})
                 continue
             for page_number, page in enumerate(pages, 1):
                 entry = {**detail, "page": page_number}
@@ -218,22 +231,20 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
                         matches = []
                 scanned += 1
                 hits.extend({**entry, **match} for match in matches)
-                log.append({**entry, "issue": issue, "hits": len(matches)})
+                if issue:
+                    issues.append({**entry, "issue": issue})
         if not scanned:
-            raise ValueError("没有可读取的 PDF。" + log[0]["issue"])
+            raise ValueError("没有可读取的 PDF。" + issues[0]["issue"])
         directory = job / "04_drawing_lookup" / "output"
         directory.mkdir(parents=True, exist_ok=True)
         filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", state["project"])
         report = directory / f"{filename}_消防设备与特殊部位现场对照.docx"
         pairs = combine_plans(zip(hits, images, strict=True))
-        pairs.sort(key=lambda pair: (state["terms"].index(pair[0]["term"]), pair[0]["building"]))
+        pairs.sort(key=lambda pair: (terms.index(pair[0]["term"]), pair[0]["building"]))
         hits = [hit for hit, _ in pairs]
-        # Do not list fire windows when their schedule rules them out.
-        window_found = any(not g.excluded and (g.table_hit or g.detail_hit) for g in schedules.values())
-        report_terms = [t for t in state["terms"] if t in searched or (t == WINDOW and window_found)]
-        write_report(report, {**state, "terms": report_terms}, pairs, log)
-    issues = [item for item in log if item["issue"]]
+        write_report(report, state["project"], pairs)
     return {"status": "partial" if issues or state.get("sourcePartial") else "completed", "progress": None,
+            "terms": terms, "issues": issues,
             "counts": {"sheets": considered, "pages": scanned, "hits": len(hits), "unchecked": len(issues)},
             "matches": hits[:50], "artifacts": [report.relative_to(job).as_posix()]}
 

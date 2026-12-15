@@ -306,8 +306,10 @@ test('only the Mac overview enables lookup and preselects the fire elevator room
   await refresh();
   assert.ok(homeLookup());
   button('图纸查找').props.onClick();
-  const option = find(render(), node => node.type === 'label' && node.children.includes('消防电梯机房'));
-  assert.equal(option.children[0].props.checked, true);
+  for (const room of ['消防电梯机房', '报警阀间']) {
+    const option = find(render(), node => node.type === 'label' && node.children.includes(room));
+    assert.equal(option.children[0].props.checked, true);
+  }
 });
 
 test('the next drawing batch uses its own project instead of the submitted draft name', async () => {

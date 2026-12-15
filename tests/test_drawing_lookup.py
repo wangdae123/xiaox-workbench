@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw
 
 import drawing_lookup as lookup
 from drawing_geometry import Plan, plan_geometry
-from lookup_rules import FIRE_LIFT, GAS, PUMP, WINDOW, combine_plans, consolidate, sheet_terms, window_schedule
+from lookup_rules import FIRE_LIFT, GAS, PUMP, VALVE, WINDOW, combine_plans, consolidate, sheet_terms, window_schedule
 from workbench import run
 
 
@@ -30,6 +30,7 @@ class DrawingLookupTest(unittest.TestCase):
             "气体灭火系统": ["柜式七氟丙烷灭火装置", "氣體滅火系統", "IG-541", "七氣丙院灭火装置"],
             "防火窗": ["乙级防火窗", "FHC-1521", "防火玻璃窗", "FC-1215", "GFC1518", "ＦＣ乙-１２１５"],
             "消防水泵房": ["消防 水泵房", "消防水池及泵房", "消防泵房"],
+            VALVE: ["湿式报警阀", "报警阀", "报警阀间", "湿式报警阀组", "预作用报警阀室", "干式报警阀", "濕式報警閥組"],
             "排烟风机房": ["排烟机房", "排烟风机房", "排风兼排烟机房"],
             "送风机房": ["送风机房", "送风机室"],
             "加压送风机房": ["加压送风机房", "正压送风机房", "加压风机房"],
@@ -42,7 +43,8 @@ class DrawingLookupTest(unittest.TestCase):
                     hits = lookup.page_hits({"ocr": [line(text)]}, list(cases))
                     self.assertEqual([item["term"] for item in hits], [target])
         for text in ["生活水泵房", "泵房控制室", "排烟风机", "排烟窗", "排风机房", "电梯机房", "防火门", "送风口",
-                     "消防电梯", "消防电梯前室", "消防电梯井", "非消防电梯机房", "普通电梯机房", "SPFCTAL.TY", "FCU-01"]:
+                     "消防电梯", "消防电梯前室", "消防电梯井", "非消防电梯机房", "普通电梯机房", "SPFCTAL.TY", "FCU-01",
+                     "报警控制器", "报警周", "湿式", "无湿式报警阀", "比例式减压阀", "报警阀压力开关", "接自报警阀组"]:
             self.assertEqual(lookup.page_hits({"text": [line(text)]}, list(cases)), [])
 
     def test_notes_and_window_codes(self):
@@ -91,19 +93,76 @@ class DrawingLookupTest(unittest.TestCase):
 
     def test_only_consult_applicable_plans(self):
         cases = [
-            ("给排水", "负一层消火栓平面图", [GAS]),
-            ("给排水", "首层消防平面图", [GAS]),
+            ("给排水", "负一层消火栓平面图", [GAS, VALVE]),
+            ("给排水", "首层消防平面图", [GAS, VALVE]),
+            ("待确认专业", "二层消防平面图", [GAS, VALVE]),
+            ("给排水", "首层喷淋平面图", [VALVE]),
+            ("给排水", "负一层自动喷水平面图", [VALVE]),
+            ("给排水", "报警阀组系统原理图", []),
+            ("给排水", "喷淋抗震支架平面图", []),
             ("给排水", "消防水泵房大样图", []),
             ("暖通", "屋面通风平面图", []),
             ("电气", "消防报警平面图", []),
             ("建筑", "总平面图", []),
-            ("建筑", "首层平面图", [WINDOW, PUMP, "排烟风机房", "送风机房", "加压送风机房", "补风机房"]),
-            ("装修", "二层平面布置图", [WINDOW]),
+            ("建筑", "首层平面图", [WINDOW, PUMP, VALVE, "排烟风机房", "送风机房", "加压送风机房", "补风机房"]),
+            ("装修", "二层平面布置图", [WINDOW, VALVE]),
         ]
         for discipline, title, expected in cases:
             with self.subTest(title=title):
                 sheet = {"discipline": discipline, "title": title}
                 self.assertEqual(sheet_terms(sheet, list(lookup.PATTERNS)), expected)
+
+    def test_alarm_valve_split_names_and_ocr_correction_require_alignment(self):
+        for top, bottom in [("湿式", "报警阀"), ("湿式", "报警周"), ("报警", "阀间"), ("湿式报警", "阀组")]:
+            page = {"ocr": [line(top, .3, .55), line(bottom, .3, .52)]}
+            hit, = lookup.page_hits(page, [VALVE])
+            self.assertEqual(hit["term"], VALVE)
+            self.assertAlmostEqual(hit["box"][3], .05)
+        self.assertFalse(lookup.page_hits({"ocr": [line("湿式", .15, .55), line("报警周", .65, .52)]}, [VALVE]))
+        self.assertFalse(lookup.page_hits({"text": [line("湿式报警周")]}, [VALVE]))
+
+    def test_alarm_valve_room_groups_nearby_equipment_only(self):
+        page = {"text": [line("湿式报警阀组", .13, width=.02), line("报警阀间", .16, width=.02),
+                         line("报警阀", .2, width=.02), line("报警阀间", .7, width=.02),
+                         line("报警阀前设信号阀", .8), line("详见湿式报警阀组", .9)]}
+        rooms = consolidate(lookup.page_hits(page, [VALVE]), page, {"floor": "负一层"}, Plan())
+        self.assertEqual([len(r["marks"]) for r in rooms], [3, 1])
+        self.assertEqual([r["location"] for r in rooms], ["负1层左侧", "负1层右侧"])
+
+    def test_valve_merge_on_offset_plans_requires_two_matching_landmarks(self):
+        def pair(code, label, x, building="A", floor="首层", offset=0):
+            page = {"text": [line(label, x, .22, .02, .005), line("进风室", x + .06, .14, .03, .005),
+                             line("控制室", x + .09 + offset, .29, .03, .005)]}
+            hit, = consolidate(lookup.page_hits(page, [VALVE]), page, {"floor": floor}, Plan(1500, 1200))
+            return {**hit, "code": code, "member": code + ".pdf", "building": building, "floor": floor}, code
+        pairs = [pair("J1", "湿式报警阀", .57), pair("S1", "报警阀间", .72),
+                 pair("J2", "报警阀", .45, offset=.05), pair("J3", "报警阀", .57, building="B"),
+                 pair("J4", "报警阀", .57, floor="二层")]
+        result = combine_plans(pairs)
+        self.assertEqual(len(result), 4)
+        first, image = result[0]
+        self.assertEqual(image, "S1")
+        self.assertEqual(first["related"], ["J1"])
+        self.assertEqual(first["location"], "首层右下")
+        self.assertNotIn("nearby", first)
+
+    def test_custom_alarm_valve_aliases_use_one_preset_and_one_crop(self):
+        with tempfile.TemporaryDirectory() as directory:
+            job = Path(directory)
+            config, state = self.make_fixture(job)
+            state.update(terms=["湿式报警阀", "报警阀", VALVE], scope=["首层"])
+            with patch.object(lookup, "read_pages", return_value=[{"ocr": [line("干式报警阀组")]}]):
+                result = lookup.lookup(job, state, config, lambda _: None)
+            self.assertEqual(result["terms"], [VALVE])
+            self.assertEqual([m["term"] for m in result["matches"]], [VALVE])
+            doc = Document(job / result["artifacts"][0])
+            self.assertEqual(len(doc.inline_shapes), 1)
+            self.assertIn(VALVE, doc.tables[0].cell(1, 0).text)
+            self.assert_title_then_table(doc)
+
+    def assert_title_then_table(self, document):
+        self.assertEqual([p.text for p in document.paragraphs], ["测试 消防设备与特殊部位现场对照"])
+        self.assertEqual([n.tag.split("}")[-1] for n in document.element.body], ["p", "tbl", "sectPr"])
 
     def test_fire_lift_roof_and_highest_plan_per_building_before_scope(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -295,8 +354,9 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertEqual(len(result["artifacts"]), 1)
             document = Document(job / result["artifacts"][0])
             self.assertEqual(len(document.inline_shapes), 2)
-            self.assertIn("现场位置", [p.text for p in document.paragraphs])
-            self.assertNotIn("说明及图表中的提及", [p.text for p in document.paragraphs])
+            self.assert_title_then_table(document)
+            self.assertEqual(len(result["issues"]), 3)
+            self.assertTrue(all(item["member"] and item["issue"] for item in result["issues"]))
             self.assertIn("消防水泵房", document.tables[0].cell(1, 0).text)
             self.assertIn("首层左侧", document.tables[0].cell(1, 0).text)
             drawing = document.inline_shapes[0]._inline.graphic.graphicData.pic.blipFill.blip
@@ -320,7 +380,8 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertEqual(result["matches"], [])
             self.assertEqual(result["counts"]["sheets"], 1)
             doc = Document(job / result["artifacts"][0])
-            self.assertTrue(any("未找到" in p.text and "消防水泵房" in p.text for p in doc.paragraphs))
+            self.assert_title_then_table(doc)
+            self.assertEqual(len(doc.tables[0].rows), 1)
             self.assertFalse(doc.inline_shapes)
             state["scope"] = ["不存在的单体"]
             with self.assertRaisesRegex(ValueError, "没有已整理"):
