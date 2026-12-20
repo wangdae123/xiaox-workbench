@@ -61,8 +61,12 @@ def is_schedule(sheet):
 
 
 def is_plan(name):
-    return bool(re.search(r"平面|楼层布置", name)) and not re.search(
-        r"总平面|总图|立面图$|系统原理|抗震支|支吊架|室外|索引图|门窗表|楼梯大样", name)
+    # A sheet may combine a floor plan with a schedule, sections or details.
+    # Reject unsuitable views individually, not the other views on that sheet.
+    views = re.split(r"[、,，;；/]|(?<=[图表])(?:及|与|和)", name)
+    return any(re.search(r"平面|楼层布置", view) and not re.search(
+        r"总平面|总图|立面图$|系统原理|抗震支|支吊架|室外|索引图|楼梯大样", view)
+        for view in views)
 
 
 def upper_floor(label):

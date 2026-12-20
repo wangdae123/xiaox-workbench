@@ -443,6 +443,48 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertEqual([m["term"] for m in result["matches"]], [PUMP])
             self.assertEqual(list(self.plans(job, result)), ["建筑/首层_标框.pdf"])
 
+    def test_combined_sheet_keeps_plan_labels_and_ignores_reference_only_sheets(self):
+        for title in ["一层平面图、屋面平面图、门窗表 第1版", "门窗表及首层平面图",
+                      "首层平面图、门窗大样图", "首层平面图及楼梯大样"]:
+            with self.subTest(title=title):
+                self.assertEqual(sheet_terms({"discipline": "建筑", "title": title}, [GENERATOR]), [GENERATOR])
+                room, = lookup.page_hits({"ocr": [line("发电机房")]}, [GENERATOR], title)
+                self.assertEqual(room["hint"], "图面标注")
+        mixed = "一层给排水及消防平面图、屋面给排水平面图、排水系统图"
+        gas, note = lookup.page_hits({"ocr": [line("七氟丙烷"), line("详见气体灭火系统图", .7)]}, [GAS], mixed)
+        self.assertEqual((gas["hint"], note["hint"]), ("图面标注", "说明或图表"))
+        for title in ["门窗表", "门窗大样图", "发电机房系统图", "总平面图、门窗表"]:
+            self.assertEqual(sheet_terms({"discipline": "建筑", "title": title}, [GENERATOR, WINDOW]), [])
+
+    def test_schedule_and_plan_passes_on_one_pdf_share_codes_but_not_marks(self):
+        for positive in (False, True):
+            with self.subTest(positive=positive), tempfile.TemporaryDirectory() as directory:
+                job = Path(directory)
+                config, state = self.make_fixture(job)
+                state.update(terms=[WINDOW, GENERATOR], scope=["首层"])
+                manifest = Path(config["manifest"])
+                title = "首层平面图、屋面平面图、门窗表"
+                manifest.write_text(manifest.read_text(encoding="utf-8-sig").replace("首层平面图", title),
+                                    encoding="utf-8-sig")
+                rows = lookup.selected_rows(manifest, ["首层"], [GENERATOR])
+                self.assertEqual([(schedule, terms) for _, schedule, terms in rows], [(False, [GENERATOR])])
+                # Table evidence must never itself generate a frame.
+                table = {"ocr": [line("乙级防火窗 C1515" if positive else "普通窗 C1515", .1)]}
+                plan = {"ocr": [line("发电机房", .52), line("C1515" if positive else "FC1515", .8)]}
+                with patch.object(lookup, "read_pages", side_effect=[[table], [plan]]) as reader:
+                    result = lookup.lookup(job, state, config, lambda _: None)
+                self.assertEqual(reader.call_count, 2)
+                table_args, plan_args = [call.args for call in reader.call_args_list]
+                self.assertEqual(table_args[2:4], ([], True))
+                self.assertFalse(plan_args[3])
+                self.assertIn(GENERATOR, plan_args[2])
+                self.assertEqual(WINDOW in plan_args[2], positive)
+                self.assertEqual(plan_args[4], {"c1515"} if positive else set())
+                self.assertEqual((result["counts"]["sheets"], result["counts"]["pages"]), (1, 1))
+                self.assertEqual([m["term"] for m in result["matches"]],
+                                 [GENERATOR, WINDOW] if positive else [GENERATOR])
+                self.assertEqual(list(self.plans(job, result)), ["建筑/首层_标框.pdf"])
+
     def test_marked_pdfs_from_multiple_zips_preserve_unmarked_pages(self):
         with tempfile.TemporaryDirectory() as directory:
             job = Path(directory).resolve()

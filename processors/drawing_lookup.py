@@ -16,7 +16,7 @@ from lookup_vision import ModelUnavailable, read_pages
 
 from drawing_geometry import plan_geometry
 from lookup_rules import (FIRE_LIFT, GENERATOR, PATTERNS, ROOF_LEVEL, VALVE, WINDOW, WindowIndex, combine_plans,
-                          consolidate, is_note, is_schedule, is_window_table, lookup_terms, normalize, plan_groups,
+                          consolidate, is_note, is_plan, is_schedule, is_window_table, lookup_terms, normalize, plan_groups,
                           sheet_terms, top_floors, window_match)
 
 
@@ -39,7 +39,7 @@ def floor_label(name: str) -> str:
     return "、".join(dict.fromkeys(re.findall(rf"首层|{ROOF_LEVEL}|{floor}", name)))
 
 
-def selected_rows(manifest: Path, scope: list[str], terms: list[str]) -> list[dict]:
+def selected_rows(manifest: Path, scope: list[str], terms: list[str]) -> list[tuple[dict, bool, list[str]]]:
     filters = [normalize(value) for value in scope]
     with manifest.open(encoding="utf-8-sig", newline="") as source:
         rows = csv.DictReader(source)
@@ -57,14 +57,18 @@ def selected_rows(manifest: Path, scope: list[str], terms: list[str]) -> list[di
             sheets.append((sheet, selected))
     buildings = {sheet["building"] for sheet, selected in sheets if selected}
     highest = top_floors(sheet for sheet, _ in sheets) if FIRE_LIFT in terms else {}
-    result = []
+    schedules, plans = [], []
     for sheet, selected in sheets:
         # A floor filter must not hide the schedule used to decide if its windows matter.
         schedule = WINDOW in terms and is_schedule(sheet) and sheet["building"] in buildings
         targets = sheet_terms(sheet, terms, highest.get(sheet["building"])) if selected else []
-        if schedule or targets:
-            result.append((sheet, schedule, targets))
-    return sorted(result, key=lambda item: not item[1])
+        # Each pass has its own OCR instructions. Finish all schedules first so
+        # their window IDs can guide the plan pass, even on the very same PDF.
+        if schedule:
+            schedules.append((sheet.copy(), True, []))
+        if targets:
+            plans.append((sheet, False, targets))
+    return schedules + plans
 
 
 def overlaps(a: dict, b: dict) -> bool:
@@ -119,6 +123,8 @@ def joined_labels(lines: list[dict], *, ocr=False):
 
 def page_hits(page: dict, terms: list[str], drawing_title: str = "", window_codes=()) -> list[dict]:
     # Overlapping model crops can contain the same annotation.
+    reference_only = not is_plan(normalize(drawing_title)) and re.search(
+        r"说明|图例|系统图|原理图|门窗表|材料表|设备表|专篇|计算书|详图|大样", drawing_title)
     found = defaultdict(list)
     result = []
     needles = {term: re.compile(PATTERNS.get(term, re.escape(normalize(term)))) for term in terms}
@@ -148,9 +154,7 @@ def page_hits(page: dict, terms: list[str], drawing_title: str = "", window_code
                     continue
                 if any(overlaps(line, other) for other in found[term]):
                     continue
-                reference = is_note(text) or re.search(
-                    r"说明|图例|系统图|原理图|门窗表|材料表|设备表|专篇|计算书|详图|大样", drawing_title)
-                hint = "说明或图表" if reference else "图面标注"
+                hint = "说明或图表" if reference_only or is_note(text) else "图面标注"
                 found[term].append(line)
                 result.append({"term": term, "evidence": evidence,
                                "method": page.get("method", label), "hint": hint, "box": [line[k] for k in ("x", "y", "width", "height")]})
@@ -181,9 +185,9 @@ def lookup(job: Path, state: dict, config: dict, progress, *, read_vision=None) 
     if not rows:
         raise ValueError("没有已整理且符合查找条件的图纸，请检查专业、图名和范围。")
     observations, issues = [], []
-    scanned = 0
+    scanned = set()
     schedules = defaultdict(WindowIndex)
-    considered = 0
+    considered = set()
     with ExitStack() as stack:
         members = defaultdict(list)
         for path in config["archives"]:
@@ -199,7 +203,7 @@ def lookup(job: Path, state: dict, config: dict, progress, *, read_vision=None) 
                 targets = [target for target in targets if target != WINDOW]
                 if not targets:
                     continue
-            considered += 1
+            considered.add(detail["member"])
             step = {"index": index, "total": len(rows), "title": detail["title"], "hits": len(observations)}
             progress(step)
             pdf = scratch / f"sheet-{index}.pdf"
@@ -234,7 +238,7 @@ def lookup(job: Path, state: dict, config: dict, progress, *, read_vision=None) 
                     matches = consolidate(candidates, page, entry, plan, layout)
                     observations.extend(({**entry, **match}, pdf) for match in matches)
                     del layout
-                scanned += 1
+                scanned.add((detail["member"], page_number))
                 if issue:
                     if page.get("stopped"):
                         issue += " 本页未读完，后续页面和图纸未读取。"
@@ -253,7 +257,7 @@ def lookup(job: Path, state: dict, config: dict, progress, *, read_vision=None) 
         hits, plans = write_bundle(bundle, groups, issues)
     return {"status": "partial" if issues or state.get("sourcePartial") else "completed", "progress": None,
             "terms": terms, "issues": issues,
-            "counts": {"sheets": considered, "pages": scanned, "hits": len(hits), "plans": plans,
+            "counts": {"sheets": len(considered), "pages": len(scanned), "hits": len(hits), "plans": plans,
                        "estimated": sum(bool(hit.get("estimated")) for hit in hits), "unchecked": len(issues)},
             "matches": hits[:50], "artifacts": [bundle.relative_to(job).as_posix()] if plans else []}
 
