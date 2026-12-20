@@ -20,7 +20,7 @@ async function waitFor(kind, id, status) {
   while (Date.now() < deadline) {
     const job = await getJob(kind, id);
     if (job.status === status) return job;
-    assert.ok(!['failed', 'partial'].includes(job.status), job.message || JSON.stringify(job.counts));
+    assert.ok(!['paused', 'failed', 'partial'].includes(job.status), job.message || JSON.stringify(job.counts));
     if (job.status === 'preview' && status === 'completed' && job.message) assert.fail(job.message);
     await setTimeout(200);
   }
@@ -66,6 +66,24 @@ try {
   const organized = await waitFor('drawings', drawings.id, 'completed');
   assert.ok(organized.artifacts.some(path => path.endsWith('.zip')));
   assert.ok(organized.artifacts.some(path => path.endsWith('.csv')));
+
+  // Exercise the actual Windows child process and the asynchronous vision
+  // bridge without a network connection or a previously cached PDF.
+  const fastPdf = join(temp, 'scan123.pdf');
+  await exec(python, ['-X', 'utf8', '-c', draw.replace('TEST 123', 'FAST 456'), fastPdf, multi]);
+  const fast = await createJob({ kind: 'drawings', project: '极速验收', files: [fastPdf], drawingMode: 'fast' }, {
+    allowExternal: true,
+    readVision: async ({ images, requestId }) => {
+      assert.ok(images[0].startsWith('iVBORw0KGgo'));
+      assert.equal(requestId, 1);
+      const fields = { title: '首层消防平面图', code: 'SS-01', building: '测试楼', discipline: '给排水' };
+      return { fields: Object.fromEntries(Object.entries(fields).map(([key, value]) => [key, { value, evidence: value }])) };
+    },
+  });
+  batchDirs.push(join(workspace, '03_drawings', 'batches', fast.id));
+  const fastResult = await waitFor('drawings', fast.id, 'completed');
+  assert.equal(fastResult.fastStats.fallback, 0);
+  assert.equal(fastResult.reviewRows[0].整理图名, '首层消防平面图');
 
   const csv = join(temp, '设备.csv');
   await writeFile(csv, '设备名称,规格型号,数量,消防系统\n室内消火栓,SN65,2,消火栓系统\n');

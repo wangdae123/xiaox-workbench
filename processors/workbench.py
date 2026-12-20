@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
+from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
@@ -40,22 +41,33 @@ def preview_csv(path: Path) -> list[dict]:
 def drawing_outputs(job: Path, state: dict, *, read_vision=None, cache_path: Path | None = None) -> dict:
     import processor
     from drawing_vision import DrawingFieldCache, VisionPipe
+    from fast_drawings import FastBatch, VisionUnavailable
 
     paths = processor.drawing_paths(job)
     processor._save_state({"batch_id": state["id"], "project_name": state["project"], "explicit_project_name": True}, paths["state_file"])
     verified_titles_path = job / "verified-titleblocks.json"
     verified_titleblocks = json.loads(verified_titles_path.read_text(encoding="utf-8")) if verified_titles_path.is_file() else None
-    with DrawingFieldCache(cache_path or ROOT / "03_drawings/state/pdf-fields.sqlite3") as cache:
-        result = processor.process_pending_batch(
-            job, read_titleblocks=True, automatic=True, read_vision=read_vision, drawing_cache=cache,
-            verified_titleblocks=verified_titleblocks,
-        )
+
+    fast = None
+    with ExitStack() as stack:
+        cache = stack.enter_context(DrawingFieldCache(cache_path or ROOT / "03_drawings/state/pdf-fields.sqlite3"))
+        if state.get("drawingMode") == "fast":
+            fast = stack.enter_context(FastBatch(read_vision, cache,
+                lambda progress: write_state(job, {**state, "progress": progress})))
+        try:
+            result = processor.process_pending_batch(
+                job, read_titleblocks=True, automatic=True, read_vision=read_vision, drawing_cache=cache,
+                verified_titleblocks=verified_titleblocks, fast_batch=fast,
+            )
+        except VisionUnavailable as exc:
+            return {"status": "paused", "message": str(exc), "fastStats": fast.stats}
     all_failed = result.failed_count and not result.organized_count and not result.removed_count
     status = "failed" if all_failed else "partial" if result.failed_count else "completed"
     outputs = [result.manifest_csv] if all_failed else [*result.output_zips, result.manifest_csv]
     vision = read_vision if isinstance(read_vision, VisionPipe) else None
     return {
         "status": status,
+        **({"fastStats": fast.stats} if fast else {}),
         "message": "没有可整理的文件，详情见清单。" if all_failed else "",
         "vision": {
             "connected": vision is not None,

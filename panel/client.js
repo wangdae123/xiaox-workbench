@@ -100,7 +100,7 @@ window.__ModuleLoader__.load({
     const navigation = { home: '首页', drawings: '图纸整理', equipment: '设备清单', lookup: '图纸查找', history: '批次记录', files: '文件管理' };
     const statuses = {
       copying: '正在导入', running: '正在处理', exporting: '正在导出', preview: '等待确认',
-      completed: '已完成', partial: '部分完成', review: '待复核', failed: '处理失败',
+      paused: '已暂停', completed: '已完成', partial: '部分完成', review: '待复核', failed: '处理失败',
     };
     const active = new Set(['copying', 'running', 'exporting']);
     const equipmentFields = ['系统', '设备名称', '数量', '出厂日期', '型号 / 厂家', '证明文件', '合格证'];
@@ -315,7 +315,7 @@ window.__ModuleLoader__.load({
       .fc-result-head { display:flex; flex-wrap:wrap; justify-content:space-between; gap:9px; align-items:start; }
       .fc-state { font-size:12px; font-weight:630; padding:4px 8px; border-radius:7px; background:var(--fc-bg); white-space:nowrap; }
       .fc-state[data-state=completed] { color:var(--fc-success); background:var(--fc-success-bg); }
-      .fc-state[data-state=review],.fc-state[data-state=partial],.fc-state[data-state=preview] { color:var(--fc-gold); background:var(--fc-gold-bg); }
+      .fc-state[data-state=paused],.fc-state[data-state=review],.fc-state[data-state=partial],.fc-state[data-state=preview] { color:var(--fc-gold); background:var(--fc-gold-bg); }
       .fc-state[data-state=failed] { color:var(--fc-danger); background:var(--fc-danger-bg); }
       .fc-error { margin-bottom:14px !important; border-left:2px solid var(--fc-danger); padding-left:10px; color:var(--fc-danger); line-height:1.55; overflow-wrap:anywhere; }
       .fc-warn { margin-bottom:14px !important; border-left:2px solid var(--fc-gold); padding:8px 12px; border-radius:0 8px 8px 0; background:var(--fc-gold-bg); color:var(--fc-gold); font-size:13px; line-height:1.55; overflow-wrap:anywhere; }
@@ -753,6 +753,13 @@ window.__ModuleLoader__.load({
       });
     }
 
+    function fastSummary(stats) {
+      if (!stats) return '正在准备图纸…';
+      const active = stats.inflight == null ? '' : stats.completed === stats.total
+        ? ' · 正在整理打包' : ` · AI 处理中 ${stats.inflight} 页`;
+      return `已识别 ${stats.completed} / ${stats.total} 页${active} · 缓存 ${stats.cached} 页 · 追加识别 ${stats.reviewed} 页 · 本地复核 ${stats.fallback} 页`;
+    }
+
     function CurrentProject({ job, busy, download, showDetails, focusRef, kind }) {
       if (!job) {
         return h('section', { className: 'fc-card fc-current', 'aria-label': '当前项目' },
@@ -761,7 +768,9 @@ window.__ModuleLoader__.load({
       }
       const working = active.has(job.status);
       const downloads = downloadButtons(job, busy, download);
-      const message = working && job.progress ? `正在读取 ${job.progress.index} / ${job.progress.total} · ${job.progress.title}`
+      const message = job.status === 'paused' ? job.message
+        : working && job.drawingMode === 'fast' ? fastSummary(job.progress)
+        : working && job.progress ? `正在读取 ${job.progress.index} / ${job.progress.total} · ${job.progress.title}`
         : job.status === 'preview' ? '确认设备分类并生成清单后即可下载。'
         : working ? '结果生成后即可下载。' : '当前没有可下载的文件。';
       return h('section', { className: working ? 'fc-card fc-current fc-current-active' : 'fc-card fc-current',
@@ -769,7 +778,7 @@ window.__ModuleLoader__.load({
         working ? h('div', { className: 'fc-activity-field', 'aria-hidden': true },
           h('div', { className: 'fc-activity-sheet', 'data-kind': job.kind }, h('div', { className: 'fc-activity-plan' }))) : null,
         h('div', { className: 'fc-current-head' },
-          h('div', null, h('p', { className: 'fc-subtle' }, '当前项目'), h('h2', null, job.project)),
+          h('div', null, h('p', { className: 'fc-subtle' }, job.drawingMode === 'fast' ? '当前项目 · 极速模式' : '当前项目'), h('h2', null, job.project)),
           h('span', { className: 'fc-state', 'data-state': job.status, role: 'status' }, statuses[job.status])),
         h('div', { className: 'fc-outputs fc-actions' },
           downloads.length ? downloads : h('p', { className: 'fc-subtle' }, message),
@@ -1015,6 +1024,8 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = useState('');
       const [workspaceMissing, setWorkspaceMissing] = useState(false);
       const [workspaceDraft, setWorkspaceDraft] = useState(() => invoke.getWorkspace?.() ?? workspace);
+      const modeKey = 'firecheck-drawing-mode';
+      const [drawingMode, setDrawingMode] = useState(() => localStorage.getItem(modeKey) === 'fast' ? 'fast' : 'standard');
       const workspaceFileInput = useRef(null);
       const heading = useRef(null);
       const scroller = useRef(null);
@@ -1183,7 +1194,7 @@ window.__ModuleLoader__.load({
           return;
         }
         if (busy || running || !project.trim() || !files.length) return;
-        action({ action: 'start', kind: page, project, files: files.map(file => file.path) }, async result => {
+        action({ action: 'start', kind: page, project, ...(page === 'drawings' ? { drawingMode } : {}), files: files.map(file => file.path) }, async result => {
           pendingFocus.current = 'current';
           updateDraft(result.kind, emptyDraft);
           await applyJob(result);
@@ -1209,6 +1220,8 @@ window.__ModuleLoader__.load({
         operation ? h('h2', null, '处理详情') : h('div', { className: 'fc-result-head' },
           h('div', null, h('h2', null, job.project), h('p', { className: 'fc-subtle' }, operations[job.kind].label)),
           h('span', { className: 'fc-state', 'data-state': job.status, role: 'status' }, statuses[job.status])),
+        job.kind === 'drawings' ? h('p', { className: 'fc-subtle', role: 'status' },
+          job.drawingMode === 'fast' ? `极速模式 · ${fastSummary(job.progress ?? job.fastStats)}` : '标准模式') : null,
         job.message ? h('p', { className: 'fc-error' }, job.message) : null,
         job.kind === 'drawings' && !active.has(job.status) && (job.vision?.unavailable || job.vision?.failedPages > 0)
           ? h('p', { className: 'fc-warn', role: 'status' }, job.vision.unavailable
@@ -1261,6 +1274,10 @@ window.__ModuleLoader__.load({
         job.notes?.length ? h('details', null, h('summary', null, '核对提示'), h('ul', null, job.notes.map((note, index) => h('li', { key: index }, note)))) : null,
         h('div', { className: 'fc-outputs fc-actions' },
           job.status === 'preview' ? button('生成原版 .xls', () => action({ action: 'export', id: job.id, systems }, applyJob), { primary: true, disabled: busy || running || !canExport }) : null,
+          job.drawingMode === 'fast' && ['paused', 'failed'].includes(job.status) && !job.artifacts?.length
+            ? ['fast', 'standard'].map(mode => button(mode === 'fast' ? '继续极速整理' : '改用标准模式',
+              () => action({ action: 'retry-drawings', id: job.id, drawingMode: mode }, applyJob),
+              { key: mode, primary: mode === 'fast', disabled: busy || running })) : null,
           job.kind === 'drawings' && job.status === 'review' ? button('重新整理', () => action({ action: 'retry-drawings', id: job.id }, applyJob), { disabled: busy || running }) : null,
           job.kind === 'lookup' && !active.has(job.status) ? button('沿用查找条件', () => prepareLookup(job), { disabled: busy }) : null,
           job.kind !== 'lookup' && ['failed', 'partial'].includes(job.status) ? button('带入原件重试', () => action({ action: 'sources', id: job.id, kind: job.kind }, sources => {
@@ -1307,6 +1324,16 @@ window.__ModuleLoader__.load({
           files.length ? h('ul', { className: 'fc-files' }, files.map(file => h('li', { key: file.path },
             h('span', { title: file.name }, `${file.name} · ${readableSize(file.bytes)}`),
             h('button', { type: 'button', disabled: busy, 'aria-label': `移除 ${file.name}`, onClick: () => updateDraft(page, { files: files.filter(item => item.path !== file.path) }) }, '×')))) : null,
+          page === 'drawings' ? h('div', { className: 'fc-input' }, '处理模式',
+            h('div', { className: 'fc-targets', role: 'radiogroup', 'aria-label': '处理模式' },
+              ...[['standard', '标准模式'], ['fast', '极速模式']].map(([mode, label]) =>
+                h('label', { key: mode }, h('input', {
+                  type: 'radio', name: 'drawingMode', value: mode, checked: drawingMode === mode, disabled: busy,
+                  onChange: () => { setDrawingMode(mode); localStorage.setItem(modeKey, mode); },
+                }), label))),
+            h('p', { className: 'fc-subtle', role: 'status' }, drawingMode === 'fast'
+              ? '适合低配置电脑。联网并行识别，会向 DeepSeek 发送更多图纸局部截图，消耗更多 Token。疑难页会在本机复核。'
+              : '优先使用本机 OCR，仅在需要补读时向 DeepSeek 发送局部截图。')) : null,
           h('label', { className: 'fc-input' }, '项目名称', h('input', { type: 'text', value: project, maxLength: 100, disabled: busy, placeholder: '输入项目名称', onChange: event => updateDraft(page, { project: event.target.value }) })),
           h('div', { className: 'fc-actions' }, running ? h('p', { className: 'fc-subtle' }, '有批次正在处理') : null,
             button(operation.action, undefined, { type: 'submit', primary: true, disabled: busy || running || !project.trim() || !files.length }))));

@@ -239,7 +239,7 @@ export function createDrawingVision(ctx, send = fetch, {
             }
             return { lines: result.lines, complete: result.complete, throttled: transientRetried };
           }
-          return { fields: result && typeof result === 'object' && !Array.isArray(result) ? result : {} };
+          return { ...(requestId && transientRetried ? { throttled: true } : {}), fields: result && typeof result === 'object' && !Array.isArray(result) ? result : {} };
         } catch {
           if (lookup) return { failed: true, reason: '模型定位结果格式异常' };
           return { fields: {} };
@@ -249,6 +249,7 @@ export function createDrawingVision(ctx, send = fetch, {
       await response.body?.cancel?.().catch(() => {});
       const status = response.status;
       if (status === 401 || status === 403) {
+        // A late rejection must not invalidate another page's refreshed token.
         if (activeAuth && auth !== activeAuth) continue;
         activeAuth = null;
         if (auth.source === 'dsh-token') {

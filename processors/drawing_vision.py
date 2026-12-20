@@ -64,7 +64,6 @@ class VisionPipe:
                     ("vision-title", "vision-heading"),
                 )
             elif portrait:
-                # Keep the standard portrait crops for readers without focused title crops.
                 rounds = (
                     ("vision-corner", "vision-title"),
                     ("vision-notice", "vision-column"),
@@ -127,6 +126,7 @@ class VisionPipe:
 class DrawingFieldCache:
     # Change this when the crop, evidence validation, or OCR interpretation changes.
     revision = 3
+    fast_revision = -1  # Separate namespace. Standard mode never consumes fast-only records.
 
     def __init__(self, path: Path):
         self.path = path
@@ -150,26 +150,26 @@ class DrawingFieldCache:
             self.connection.close()
             self.connection = None
 
-    def get(self, digest: str, page: int) -> dict[str, str]:
+    def get(self, digest: str, page: int, *, fast=False) -> dict[str, str]:
         if not self.connection:
             return {}
         try:
             row = self.connection.execute(
                 "SELECT fields FROM pdf_fields WHERE digest=? AND page=? AND revision=?",
-                (digest, page, self.revision),
+                (digest, page, self.fast_revision if fast else self.revision),
             ).fetchone()
             return json.loads(row[0]) if row else {}
         except (sqlite3.Error, ValueError):
             return {}
 
-    def put(self, digest: str, page: int, fields: dict[str, str]) -> None:
+    def put(self, digest: str, page: int, fields: dict[str, str], *, fast=False) -> None:
         if not self.connection:
             return
         try:
             self.connection.execute(
                 "INSERT INTO pdf_fields VALUES (?, ?, ?, ?) "
                 "ON CONFLICT DO UPDATE SET fields=excluded.fields",
-                (digest, page, self.revision, json.dumps(fields, ensure_ascii=False)),
+                (digest, page, self.fast_revision if fast else self.revision, json.dumps(fields, ensure_ascii=False)),
             )
         except sqlite3.Error:
             pass

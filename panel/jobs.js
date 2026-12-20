@@ -160,8 +160,9 @@ function queue(dir, state, operation, options, prepare, readVision, sourceDir) {
   })();
 }
 
-export async function createJob({ kind, project, files }, { allowExternal = false, readVision } = {}) {
+export async function createJob({ kind, project, files, drawingMode = 'standard' }, { allowExternal = false, readVision } = {}) {
   if (!Object.hasOwn(groups, kind) || !groups[kind].extensions) throw Error('请选择业务类型。');
+  if (kind === 'drawings' && !['standard', 'fast'].includes(drawingMode)) throw Error('请选择图纸处理模式。');
   const title = typeof project === 'string' ? project.trim() : '';
   if (!title || title.length > 100 || /^\.+$/u.test(title) || /[\x00-\x1f/\\]/u.test(title)) throw Error('请填写有效的项目名，长度不超过 100 字。');
   await access(runtime, constants.X_OK).catch(() => {
@@ -173,6 +174,7 @@ export async function createJob({ kind, project, files }, { allowExternal = fals
   const dir = batchDir(kind, id);
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const state = { id, kind, project: title, status: 'copying', createdAt: new Date().toISOString(), files: inputs.map(({ name, bytes }) => ({ name, bytes })) };
+  if (kind === 'drawings') state.drawingMode = drawingMode;
   await writeJob(dir, state);
   queue(dir, state, 'process', {}, () => stage(dir, group, inputs), kind === 'drawings' ? readVision : undefined);
   return state;
@@ -230,10 +232,18 @@ export async function getJob(kind, id) {
   return { ...state, artifacts: state.artifacts.filter((_, index) => files[index]) };
 }
 
-export async function retryDrawingJob(id, readVision) {
+export async function retryDrawingJob(id, readVision, drawingMode) {
   const dir = batchDir('drawings', id);
   const state = await readJob(dir);
-  if (state.kind !== 'drawings' || state.status !== 'review') throw Error('这批图纸已处理或已在运行。');
+  const resumable = state.drawingMode === 'fast' && ['paused', 'failed'].includes(state.status) && !state.artifacts?.length;
+  if (state.kind !== 'drawings' || (!resumable && state.status !== 'review')) throw Error('这批图纸已处理或已在运行。');
+  if (resumable) {
+    if (!['standard', 'fast'].includes(drawingMode)) throw Error('请选择图纸处理模式。');
+    state.drawingMode = drawingMode;
+    state.message = '';
+    delete state.progress;
+    delete state.fastStats;
+  }
   await jobSources('drawings', id);
   await unlink(join(dir, groups.drawings.name, 'state', 'retained_drawings.json')).catch(error => {
     if (error.code !== 'ENOENT') throw error;

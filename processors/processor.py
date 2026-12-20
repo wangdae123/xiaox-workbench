@@ -2338,7 +2338,7 @@ def _narrow_title_fields(lines: list[dict]) -> dict[str, str]:
 class _TitleblockSession:
     """Keep one PDF reader alive per page so it can reuse the rendered image."""
 
-    def __init__(self, command: list[str], path: Path):
+    def __init__(self, command: list[str], path: Path | None = None):
         self.command = command
         self.path = path
         self.proc: subprocess.Popen | None = None
@@ -2357,7 +2357,7 @@ class _TitleblockSession:
     def __enter__(self) -> _TitleblockSession:
         try:
             self.proc = subprocess.Popen(
-                [*self.command, "ocr-session", str(self.path)],
+                [*self.command, "ocr-session", str(self.path)] if self.path else self.command,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
@@ -2535,13 +2535,18 @@ def _split_pdf_pages(path: Path, destination: Path) -> list[Path]:
             capture_output=True, timeout=180, check=True,
         )
         count = int(result.stdout)
-        if count == 1:
-            return []
-        pages = [destination / f"{index}.pdf" for index in range(1, count + 1)]
-        if 1 < count <= 5000 and all(page.is_file() and page.stat().st_size for page in pages):
-            return pages
+        return _split_result(count, destination)
     except (OSError, ValueError, subprocess.SubprocessError):
-        pass
+        raise ValueError("无法读取或完整拆分 PDF") from None
+
+
+def _split_result(count: int, destination: Path) -> list[Path]:
+    if count == 1:
+        return []
+    if 1 < count <= 5000:
+        pages = [destination / f"{index}.pdf" for index in range(1, count + 1)]
+        if all(page.is_file() and page.stat().st_size for page in pages):
+            return pages
     raise ValueError("无法读取或完整拆分 PDF")
 
 
@@ -2895,7 +2900,7 @@ def process_pending_batch(
     workspace_root: Path | None = None, *, read_titleblocks: bool = False, vision_reader=None,
     require_resolved_disciplines: bool = False, require_review_free: bool = False,
     verified_titleblocks: dict[str, dict[str, str]] | None = None,
-    automatic: bool = False, read_vision=None, drawing_cache=None,
+    automatic: bool = False, read_vision=None, drawing_cache=None, fast_batch=None,
 ) -> ProcessResult:
     if workspace_root is not None:
         ensure_user_workspace(workspace_root)
@@ -2942,7 +2947,7 @@ def process_pending_batch(
             verified_titleblocks=verified_titleblocks,
             automatic=automatic,
             read_vision=read_vision,
-            drawing_cache=drawing_cache,
+            drawing_cache=drawing_cache, fast_batch=fast_batch,
         )
     finally:
         _cleanup_processing(batch_dir)
@@ -2967,7 +2972,7 @@ def _execute_pending_batch(
     verified_titleblocks: dict[str, dict[str, str]] | None,
     automatic: bool,
     read_vision,
-    drawing_cache,
+    drawing_cache, fast_batch,
 ) -> ProcessResult:
     inbox = paths["inbox"]
     output = paths["output"]
@@ -3044,6 +3049,8 @@ def _execute_pending_batch(
     confirmed_groups: dict[tuple[Path, str, str, str], list[str]] = defaultdict(list)
     fallback_buildings: set[str] = set()
     source_digests: dict[tuple[Path, str], str] = {}
+    pending_records = []
+    split_pdf = fast_batch.split if fast_batch else _split_pdf_pages
     unnamed_count = 0
 
     if read_titleblocks:
@@ -3082,7 +3089,7 @@ def _execute_pending_batch(
                         prepared.append((path, member, 0))
                         continue
                     try:
-                        pages = _split_pdf_pages(path, batch_dir / "split" / str(index) / str(file_index))
+                        pages = split_pdf(path, batch_dir / "split" / str(index) / str(file_index))
                     except ValueError:
                         split_errors.add(member)
                     else:
@@ -3150,26 +3157,31 @@ def _execute_pending_batch(
                                     digest = hashlib.file_digest(source, "sha256").hexdigest()
                                 source_digests[archive, member] = digest
                         cached = drawing_cache.get(digest, page_number) if digest else {}
-                        first_catalog_check = 0 < page_number <= 3 and not cached.get("catalog_checked")
-                        if first_catalog_check and _read_pdf_catalog(path):
-                            local = {"title": "图纸目录", "method": "目录表头OCR", "discard": "图纸目录"}
-                        else:
-                            local = cached if cached.get("discard") or _valid_titleblock_title(cached.get("title", "")) else _read_pdf_titleblock(path)
-                        if first_catalog_check:
-                            local = {**local, "catalog_checked": "1"}
-                        record = _resolve_pdf_fields(
-                            path, local, filename_title=_filename_drawing_title(original_name, guess),
+                        context = dict(
+                            filename_title=_filename_drawing_title(original_name, guess),
                             filename_code=code,
                             source_discipline=_drawing_discipline(
                                 original_name, guess, context_discipline, default_discipline, filename_code=code,
                             ),
-                            source_building=fallback, page_number=page_number, read_vision=read_vision,
+                            source_building=fallback, page_number=page_number,
                         )
-                        cacheable = {k: v for k, v in record.items() if k not in _EPHEMERAL_RECORD_KEYS}
-                        if digest and cacheable.get("title") and cacheable != cached and not record.get("unresolved_conflict"):
-                            drawing_cache.put(digest, page_number, cacheable)
-                        elif cached and cacheable == cached:
-                            record["reused"] = "1"
+                        if fast_batch:
+                            record = fast_batch.add(path, digest, cached, context,
+                                                    grouped=len(prepared) > 1)
+                        else:
+                            first_catalog_check = 0 < page_number <= 3 and not cached.get("catalog_checked")
+                            if first_catalog_check and _read_pdf_catalog(path):
+                                local = {"title": "图纸目录", "method": "目录表头OCR", "discard": "图纸目录"}
+                            else:
+                                local = cached if cached.get("discard") or _valid_titleblock_title(cached.get("title", "")) else _read_pdf_titleblock(path)
+                            if first_catalog_check:
+                                local = {**local, "catalog_checked": "1"}
+                            record = _resolve_pdf_fields(path, local, read_vision=read_vision, **context)
+                            cacheable = {k: v for k, v in record.items() if k not in _EPHEMERAL_RECORD_KEYS}
+                            if digest and cacheable.get("title") and cacheable != cached and not record.get("unresolved_conflict"):
+                                drawing_cache.put(digest, page_number, cacheable)
+                            elif cached and cacheable == cached:
+                                record["reused"] = "1"
                     else:
                         record = _read_pdf_titleblock(path, vision_reader)
                     if not automatic and not verified and not page_number and not record.get("discard"):
@@ -3181,42 +3193,53 @@ def _execute_pending_batch(
                             record = {**record, "title": fallback_title, "method": "单页PDF原文件图号及完整图名"}
                             if not _discipline_from_code(record.get("code", "")):
                                 record["code"] = code
-                if automatic and not (record.get("discard") or record.get("failure")):
-                    if not record.get("title"):
-                        filename_title = _filename_drawing_title(original_name, guess) if not page_number else ""
-                        if filename_title:
-                            record.update(title=filename_title, method=_FILENAME_METHOD)
-                        else:
-                            unnamed_count += 1
-                            suffix = f"_第{page_number:03d}页" if page_number else ""
-                            record.update(title=f"图纸_{unnamed_count:03d}{suffix}", method=_GENERIC_METHOD)
-                    if not record.get("code") and code and not page_number:
-                        record.update(code=code, code_method=_FILENAME_METHOD)
-                pdf_records[archive, member, page_number] = record
-                if initial or record.get("failure"):
-                    continue
-                label = _building_from_titleblock_and_source(
-                    record.get("building", ""), context_building or named_building or default_building,
-                )
-                if _is_noise_building_part(label):
-                    label = ""
-                source_label = next((name for name in (named_building, context_building, default_building)
-                                     if name and _pdf_building_key(name) == _pdf_building_key(label)), "")
-                label = source_label or label
-                if _pdf_building_key(label) == _pdf_building_key(project_name):
-                    label = ""
-                if label == "待确认" or _is_project_level_building(label, project_name):
-                    label = ""
-                discipline = _drawing_discipline(
-                    original_name, record.get("title", ""), context_discipline, default_discipline,
-                    code=record.get("code", "") if record.get("code_method") != _FILENAME_METHOD else "",
-                    titleblock=record.get("discipline", ""), filename_code=code,
-                )
-                record.update(resolved_building=label, fallback_building=fallback, resolved_discipline=discipline)
-                if label and not record.get("discard"):
-                    buildings.add(label)
-                if fallback and not record.get("discard"):
-                    fallback_buildings.add(fallback)
+                pending_records.append((archive, member, page_number, record, initial, fallback,
+                                        context_building, named_building, default_building,
+                                        context_discipline, default_discipline, code, guess))
+        if fast_batch:
+            fast_batch.run()
+        # Apply the same naming and group rules in source order, regardless of
+        # which page's model response arrived first.
+        for (archive, member, page_number, record, initial, fallback, context_building,
+             named_building, default_building, context_discipline, default_discipline,
+             code, guess) in pending_records:
+            original_name = Path(member).name
+            if automatic and not (record.get("discard") or record.get("failure")):
+                if not record.get("title"):
+                    filename_title = _filename_drawing_title(original_name, guess) if not page_number else ""
+                    if filename_title:
+                        record.update(title=filename_title, method=_FILENAME_METHOD)
+                    else:
+                        unnamed_count += 1
+                        suffix = f"_第{page_number:03d}页" if page_number else ""
+                        record.update(title=f"图纸_{unnamed_count:03d}{suffix}", method=_GENERIC_METHOD)
+                if not record.get("code") and code and not page_number:
+                    record.update(code=code, code_method=_FILENAME_METHOD)
+            pdf_records[archive, member, page_number] = record
+            if initial or record.get("failure"):
+                continue
+            label = _building_from_titleblock_and_source(
+                record.get("building", ""), context_building or named_building or default_building,
+            )
+            if _is_noise_building_part(label):
+                label = ""
+            source_label = next((name for name in (named_building, context_building, default_building)
+                                 if name and _pdf_building_key(name) == _pdf_building_key(label)), "")
+            label = source_label or label
+            if _pdf_building_key(label) == _pdf_building_key(project_name):
+                label = ""
+            if label == "待确认" or _is_project_level_building(label, project_name):
+                label = ""
+            discipline = _drawing_discipline(
+                original_name, record.get("title", ""), context_discipline, default_discipline,
+                code=record.get("code", "") if record.get("code_method") != _FILENAME_METHOD else "",
+                titleblock=record.get("discipline", ""), filename_code=code,
+            )
+            record.update(resolved_building=label, fallback_building=fallback, resolved_discipline=discipline)
+            if label and not record.get("discard"):
+                buildings.add(label)
+            if fallback and not record.get("discard"):
+                fallback_buildings.add(fallback)
         failed_count += len(failed_inputs)
         if not buildings:
             buildings = fallback_buildings

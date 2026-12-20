@@ -45,14 +45,19 @@ def ocr_engine():
     return RapidOCR(intra_op_num_threads=2, inter_op_num_threads=1)
 
 
-def text_lines(page) -> list[dict]:
+def text_lines(page, *, max_rects: int | None = None) -> list[dict]:
     if page.get_rotation():
         return []
     left, bottom, right, top = page.get_bbox()
     width, height = right - left, top - bottom
     text = page.get_textpage()
     lines = []
-    for index in range(text.count_rects()):
+    count = text.count_rects()
+    # For dense CAD exports, bounded text extraction per rectangle can be
+    # quadratic. Defer the whole field set to vision rather than truncate it.
+    if max_rects is not None and count > max_rects:
+        return []
+    for index in range(count):
         x0, y0, x1, y1 = text.get_rect(index)
         if x1 < left + width * 0.72 and y0 > bottom + height * 0.20:
             continue

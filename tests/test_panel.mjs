@@ -656,3 +656,57 @@ test('isEmptyBatch ignores leftover processing temps and job.writing but keeps r
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test('drawing mode defaults to standard, survives navigation and only accompanies drawing submissions', async () => {
+  const { renderWorkbench, store } = await loadClientAndInvoke({
+    scriptUrl: 'file:///tmp/xiaox-workbench/panel/client.js',
+    remote: {}, pathFor: file => '/tmp/' + file.name,
+  });
+  const submitted = [];
+  const render = () => renderWorkbench(async params => {
+    if (params.action === 'overview') return { history: [], current: {}, running: false };
+    submitted.push(params);
+    return { id: 'job', kind: params.kind, status: 'completed', project: params.project };
+  });
+  function find(node, predicate) {
+    if (node && predicate(node)) return node;
+    for (const child of Array.isArray(node) ? node : node?.children ?? []) {
+      const match = find(child, predicate);
+      if (match) return match;
+    }
+  }
+  const go = text => find(render(), n => n.type === 'button' && n.children.includes(text)).props.onClick();
+  const option = value => find(render(), n => n.props?.name === 'drawingMode' && n.props.value === value);
+  const submit = async name => {
+    find(render(), n => n.props?.multiple).props.onChange({ target: { files: [{ name, size: 20 }] } });
+    find(render(), n => n.props?.placeholder === '输入项目名称').props.onChange({ target: { value: '验收' } });
+    find(render(), n => n.type === 'form').props.onSubmit({ preventDefault() {} });
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  go('图纸整理');
+  assert.equal(option('standard').props.checked, true);
+  option('fast').props.onChange();
+  assert.equal(store.get('firecheck-drawing-mode'), 'fast');
+  go('设备清单');
+  assert.equal(option('fast'), undefined);
+  await submit('设备.csv');
+  assert.equal('drawingMode' in submitted[0], false);
+  go('图纸整理');
+  assert.equal(option('fast').props.checked, true);
+  await submit('原图.pdf');
+  assert.equal(submitted[1].drawingMode, 'fast');
+  await assert.rejects(createJob({ kind: 'drawings', drawingMode: 'bad' }), /处理模式/);
+});
+
+test('parallel page requests share authorization and report transient throttling', async () => {
+  let resolutions = 0, attempts = 0;
+  const vision = createDrawingVision(mockCtx(async () => {
+    resolutions++;
+    return 'local-test';
+  }), async () => ++attempts === 1 ? statusResponse(429) : okResponse({}), { retryDelayMs: 0 });
+  const replies = await Promise.all([1, 2, 3, 4].map(requestId =>
+    vision({ fields: ['title'], images: [png], requestId })));
+  assert.equal(resolutions, 1);
+  assert.equal(attempts, 5);
+  assert.equal(replies.filter(reply => reply.throttled).length, 1);
+});
