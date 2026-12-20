@@ -104,7 +104,7 @@ window.__ModuleLoader__.load({
     };
     const active = new Set(['copying', 'running', 'exporting']);
     const equipmentFields = ['系统', '设备名称', '数量', '出厂日期', '型号 / 厂家', '证明文件', '合格证'];
-    const lookupTargets = ['气体灭火系统', '防火窗', '消防水泵房', '报警阀间', '排烟风机房', '送风机房', '加压送风机房', '补风机房', '消防电梯机房'];
+    const lookupTargets = ['气体灭火系统', '防火窗', '消防水泵房', '报警阀间', '排烟风机房', '送风机房', '加压送风机房', '补风机房', '消防电梯机房', '发电机房'];
     const drawingFields = ['判断单体', '判断专业', '整理图名', '整理图号', '命名依据', '原PDF页码', '状态', '说明'];
     const emptyDraft = { files: [], project: null };
     function suggestProject(files, kind) {
@@ -1225,7 +1225,8 @@ window.__ModuleLoader__.load({
         job.kind === 'lookup' ? h(React.Fragment, null,
           h('p', { className: 'fc-subtle' }, `查找「${job.terms.join('、')}」 · ${job.scope.join('、') || '全部已整理图纸'}`),
           job.sourcePartial ? h('p', { className: 'fc-warn' }, '来源批次仅部分完成，本次仅查阅已整理的图纸。') : null,
-          job.progress ? h('p', { role: 'status' }, `正在读取 ${job.progress.index} / ${job.progress.total} · ${job.progress.title}`) : null,
+          job.progress ? h('p', { role: 'status' }, `模型识图 ${job.progress.index} / ${job.progress.total} · ${job.progress.title}`,
+            job.progress.tiles ? ` · 第 ${job.progress.page} 页 · ${job.progress.done} / ${job.progress.tiles} 个图块` : '') : null,
           job.counts?.estimated ? h('p', { className: 'fc-warn' }, '部分墙线不完整，已按标注估算范围，请对照原图确认。') : null,
           job.matches?.length ? h('details', null,
             h('summary', null, `查看来源图纸（前 ${job.matches.length} 处）`),
@@ -1289,7 +1290,8 @@ window.__ModuleLoader__.load({
           h('label', { className: 'fc-input' }, '图纸范围（选填）',
             h('input', { type: 'text', value: scope, maxLength: 1000, disabled: busy,
               placeholder: '填写单体、专业、图名或图号，留空自动选图', onChange: event => updateDraft(page, { scope: event.target.value }) })),
-          h('p', { className: 'fc-subtle' }, '气体灭火查消防或消火栓平面图，同一房间的多处气瓶只框一次。能对齐的同层图纸合并标框，标好的 PDF 副本打包下载。防火窗先核对门窗表或大样图。湿式报警阀、报警阀组等统一归入报警阀间。设备机房查建筑平面图，消防电梯机房重点查顶层、屋面和天面。多个筛选词用顿号分隔。'),
+          h('p', { className: 'fc-subtle' }, '气体灭火查消防或消火栓平面图，发电机房等设备房查建筑平面图。每个标框留在对应原图上，PDF 副本打包下载。'),
+          h('p', { className: 'fc-subtle' }, '查找会分块发送相关图面和查找词给 DeepSeek Flash，使用模型 OCR 并消耗 Token。请确认项目允许发送。模型不可用时会提示重试。'),
           h('div', { className: 'fc-actions' }, running ? h('p', { className: 'fc-subtle' }, '有批次正在处理') : null,
             button(operation.action, undefined, { type: 'submit', primary: true, disabled: busy || running || !selectedSource || !terms.trim() }))))
         : operation && h('section', { className: 'fc-card', 'aria-label': '新建批次' },

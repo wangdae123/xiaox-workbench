@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import vm from 'node:vm';
-import { createDrawingVision } from '../panel/drawing-vision.js';
+import { createDrawingVision, createLookupVision } from '../panel/drawing-vision.js';
 import { createJob, createLookup, isEmptyBatch, jobSources, workbenchOverview } from '../panel/jobs.js';
 
 const png = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAEElEQVR4nGP4z8BQDwAEgAF/QualzQAAAABJRU5ErkJggg==';
@@ -51,6 +51,37 @@ function statusResponse(status) {
     body: { async cancel() {} },
   };
 }
+
+test('lookup sends the relevant targets and window IDs to Flash and returns located labels', async () => {
+  const labels = [{ text: '柴油发电机房', box: [200, 400, 325, 445] }];
+  const calls = [];
+  const vision = createLookupVision(mockCtx(async () => 'lookup-token'), async (url, options) => {
+    assert.equal(url, 'https://api.deepseek.com/anthropic/v1/messages');
+    const { model, messages } = JSON.parse(options.body);
+    assert.equal(model, 'deepseek-flash');
+    const [prompt, image] = messages[0].content;
+    assert.equal(image.source.data, png);
+    calls.push(prompt.text);
+    return okResponse({ lines: labels, complete: true });
+  });
+  const answer = await vision({ images: [png], targets: ['发电机房', '防火窗'], codes: ['C1318'] });
+  assert.deepEqual(answer.lines, labels);
+  assert.equal(answer.complete, true);
+  assert.match(calls[0], /柴油发电机房/);
+  assert.match(calls[0], /C1318/);
+  assert.doesNotMatch(calls[0], /气体灭火/);
+  await vision({ images: [png], targets: ['防火窗'], codes: [], schedule: true });
+  assert.match(calls[1], /门窗表/);
+});
+
+test('lookup cannot mistake invalid model data or missing login for no matches', async () => {
+  const request = { images: [png], targets: ['发电机房'], codes: [] };
+  const invalid = createLookupVision(mockCtx(async () => 'token'), async () => okResponse({ lines: [] }));
+  assert.equal((await invalid(request)).failed, true);
+  const missing = createLookupVision({ get: name => name === 'credentials' ? { resolve: async () => null } : null },
+    async () => assert.fail('no network request without login'));
+  assert.equal((await missing(request)).unavailable, true);
+});
 
 test('drawing-vision retries transient failure without tripping breaker on single outage', async () => {
   let calls = 0;
@@ -306,7 +337,7 @@ test('only the Mac overview enables lookup and preselects the fire elevator room
   await refresh();
   assert.ok(find(homeLookup(), node => node.type === 'p' && node.children.some(text => text.includes('在平面图上框出') && text.includes('打包下载 PDF 副本'))));
   button('图纸查找').props.onClick();
-  for (const room of ['消防电梯机房', '报警阀间']) {
+  for (const room of ['消防电梯机房', '报警阀间', '发电机房']) {
     const option = find(render(), node => node.type === 'label' && node.children.includes(room));
     assert.equal(option.children[0].props.checked, true);
   }

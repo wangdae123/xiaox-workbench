@@ -212,7 +212,8 @@ def run(job: Path, operation: str, config: dict, *, read_vision=None) -> int:
         elif operation == "process" and state["kind"] == "lookup" and sys.platform == "darwin":
             from drawing_lookup import lookup
 
-            result = lookup(job, state, config, lambda progress: write_state(job, {**state, "progress": progress}))
+            result = lookup(job, state, config, lambda progress: write_state(job, {**state, "progress": progress}),
+                            read_vision=read_vision)
         else:
             raise ValueError("无法识别该任务操作。")
     except Exception as exc:

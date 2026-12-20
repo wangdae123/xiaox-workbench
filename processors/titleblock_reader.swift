@@ -26,12 +26,6 @@ struct SessionReply: Encodable {
     let lines: [Line]
 }
 
-struct LookupPage: Encodable {
-    var text: [Line] = []
-    var ocr: [Line] = []
-    var incomplete = false
-}
-
 func readTitleCell(in image: CGImage, lines: [Line], request: VNRecognizeTextRequest) -> [Line] {
     func label(_ line: Line) -> String { line.text.filter { !$0.isWhitespace } }
 
@@ -176,53 +170,6 @@ final class PageProcessor {
             rotatedLeft = upright
         }
         return upright
-    }
-
-    // Coordinates are fractions of the visible page, measured from the bottom left.
-    func lookup() -> LookupPage {
-        var result = LookupPage()
-        if page.rotation == 0 {
-            for selection in page.selection(for: bounds)?.selectionsByLine() ?? [] {
-                guard let text = selection.string, !text.isEmpty else { continue }
-                let box = selection.bounds(for: page).intersection(bounds)
-                guard !box.isEmpty else { continue }
-                result.text.append(Line(text, CGRect(x: (box.minX - bounds.minX) / width,
-                    y: (box.minY - bounds.minY) / height, width: box.width / width, height: box.height / height)))
-            }
-        }
-        guard let full = renderBitmap(forPageMode: false, detailSize: 7600) else {
-            result.incomplete = true
-            return result
-        }
-        // CAD drawings often encode labels as strokes, even when a text layer exists.
-        let w = CGFloat(full.width), h = CGFloat(full.height)
-        let request = VNRecognizeTextRequest()
-        request.recognitionLevel = .accurate
-        request.recognitionLanguages = ["zh-Hans", "en-US"]
-        request.usesLanguageCorrection = true
-        for y in stride(from: 0, to: full.height, by: 1500) {
-            for x in stride(from: 0, to: full.width, by: 1500) {
-                autoreleasepool {
-                    let area = CGRect(x: x, y: y, width: 1740, height: 1740)
-                        .intersection(CGRect(x: 0, y: 0, width: w, height: h))
-                    if (x > 0 && area.width <= 240) || (y > 0 && area.height <= 240) { return }
-                    guard let tile = full.cropping(to: area),
-                          (try? VNImageRequestHandler(cgImage: tile).perform([request])) != nil else {
-                        result.incomplete = true
-                        return
-                    }
-                    for observation in request.results ?? [] {
-                        guard let candidate = observation.topCandidates(1).first else { continue }
-                        let rect = observation.boundingBox
-                        result.ocr.append(Line(candidate.string, CGRect(
-                            x: (area.minX + rect.minX * area.width) / w,
-                            y: 1 - (area.maxY - rect.minY * area.height) / h,
-                            width: rect.width * area.width / w, height: rect.height * area.height / h)))
-                    }
-                }
-            }
-        }
-        return result
     }
 
     func run(requestedMode: String, outputPath: String?) -> (Int32, [Line]) {
@@ -380,19 +327,6 @@ let args = CommandLine.arguments
 guard args.count >= 3, let document = PDFDocument(url: URL(fileURLWithPath: args[2])),
       !document.isLocked, document.pageCount > 0 else { exit(2) }
 let requestedMode = args[1]
-
-if requestedMode == "lookup" {
-    let encoder = JSONEncoder()
-    for index in 0..<document.pageCount {
-        try autoreleasepool {
-            let result = document.page(at: index).flatMap { PageProcessor(page: $0) }?.lookup()
-                ?? LookupPage(incomplete: true)
-            FileHandle.standardOutput.write(try encoder.encode(result))
-            FileHandle.standardOutput.write(Data([10]))
-        }
-    }
-    exit(0)
-}
 
 if requestedMode == "document" {
     guard document.pageCount > 1, let text = document.page(at: 0)?.string else { exit(2) }

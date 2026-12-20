@@ -18,8 +18,8 @@ from PIL import Image, ImageDraw
 
 import drawing_lookup as lookup
 from drawing_geometry import Plan, plan_geometry
-from lookup_rules import (FIRE_LIFT, GAS, PUMP, VALVE, WINDOW, combine_plans, consolidate,
-                          landmarks, plan_groups, sheet_terms, window_schedule)
+from lookup_rules import (FIRE_LIFT, GAS, GENERATOR, PUMP, VALVE, WINDOW, combine_plans, consolidate,
+                          lookup_terms, plan_groups, sheet_terms, window_schedule)
 from room_geometry import Linework, room_layout
 from lookup_report import mark_pdf, write_bundle
 from workbench import run
@@ -35,6 +35,7 @@ class DrawingLookupTest(unittest.TestCase):
             "气体灭火系统": ["柜式七氟丙烷灭火装置", "氣體滅火系統", "IG-541", "七氣丙院灭火装置"],
             "防火窗": ["乙级防火窗", "FHC-1521", "防火玻璃窗", "FC-1215", "GFC1518", "ＦＣ乙-１２１５"],
             "消防水泵房": ["消防 水泵房", "消防水池及泵房", "消防泵房"],
+            GENERATOR: ["发电机房", "柴油发电机房", "柴油发电机组房", "柴发机房", "柴发室", "柴油發電機房"],
             VALVE: ["湿式报警阀", "报警阀", "报警阀间", "湿式报警阀组", "预作用报警阀室", "干式报警阀", "濕式報警閥組"],
             "排烟风机房": ["排烟机房", "排烟风机房", "排风兼排烟机房"],
             "送风机房": ["送风机房", "送风机室"],
@@ -49,8 +50,18 @@ class DrawingLookupTest(unittest.TestCase):
                     self.assertEqual([item["term"] for item in hits], [target])
         for text in ["生活水泵房", "泵房控制室", "排烟风机", "排烟窗", "排风机房", "电梯机房", "防火门", "送风口",
                      "消防电梯", "消防电梯前室", "消防电梯井", "非消防电梯机房", "普通电梯机房", "SPFCTAL.TY", "FCU-01",
+                     "柴发控制室", "发电机房控制室", "柴油发电机房烟井", "发电机房储油间", "发电机组",
                      "报警控制器", "报警周", "湿式", "无湿式报警阀", "比例式减压阀", "报警阀压力开关", "接自报警阀组"]:
             self.assertEqual(lookup.page_hits({"text": [line(text)]}, list(cases)), [])
+
+    def test_generator_aliases_and_wrapped_labels(self):
+        self.assertEqual(lookup_terms(["柴油发电机房", "柴发机房", GENERATOR]), [GENERATOR])
+        for prefix, suffix in [("发电", "机房"), ("柴发", "机房"), ("柴油发电", "机房"),
+                               ("柴油发电机", "房"), ("柴油", "发电机房"), ("柴油发电", "机组房")]:
+            page = {"ocr": [line(prefix, .3, .55), line(suffix, .3, .52)]}
+            hit, = lookup.page_hits(page, [GENERATOR])
+            self.assertEqual(hit["term"], GENERATOR)
+            self.assertAlmostEqual(hit["box"][3], .05)
 
     def test_notes_and_window_codes(self):
         for title, evidence in [("门窗表", "甲级防火窗"), ("首层平面图", "未设防火窗"),
@@ -109,13 +120,20 @@ class DrawingLookupTest(unittest.TestCase):
             ("暖通", "屋面通风平面图", []),
             ("电气", "消防报警平面图", []),
             ("建筑", "总平面图", []),
-            ("建筑", "首层平面图", [WINDOW, PUMP, VALVE, "排烟风机房", "送风机房", "加压送风机房", "补风机房"]),
+            ("建筑", "首层平面图", [WINDOW, PUMP, GENERATOR, VALVE, "排烟风机房", "送风机房", "加压送风机房", "补风机房"]),
             ("装修", "二层平面布置图", [WINDOW, VALVE]),
         ]
         for discipline, title, expected in cases:
             with self.subTest(title=title):
                 sheet = {"discipline": discipline, "title": title}
                 self.assertEqual(sheet_terms(sheet, list(lookup.PATTERNS)), expected)
+
+    def test_gas_requires_a_fire_plan_in_the_right_discipline(self):
+        for trade in ["建筑", "装修", "电气", "暖通"]:
+            for title in ["首层消防平面图", "二层消火栓平面图", "三层建筑平面图"]:
+                self.assertEqual(sheet_terms({"discipline": trade, "title": title}, [GAS, "七氟丙烷气瓶"]), [])
+        self.assertEqual(sheet_terms({"discipline": "消防", "title": "一层气体灭火平面图"},
+                                     [GENERATOR, GAS]), [GAS])
 
     def test_alarm_valve_split_names_and_ocr_correction_require_alignment(self):
         for top, bottom in [("湿式", "报警阀"), ("湿式", "报警周"), ("报警", "阀间"), ("湿式报警", "阀组")]:
@@ -285,7 +303,8 @@ class DrawingLookupTest(unittest.TestCase):
             config, state = self.make_fixture(job)
             state.update(scope=["首层"], terms=[GAS, VALVE])
             manifest = Path(config["manifest"])
-            manifest.write_text(manifest.read_text(encoding="utf-8-sig").replace("首层平面图", "首层消防平面图"),
+            manifest.write_text(manifest.read_text(encoding="utf-8-sig").replace(",建筑,", ",给排水,")
+                                .replace("首层平面图", "首层消防平面图"),
                                 encoding="utf-8-sig")
             page = {"ocr": [line("七氟丙烷气瓶", 60/800, .60), line("柜式七氟丙烷", .37, .22),
                             line("储油间", .03, .54), line("配电房", .30, .45),
@@ -325,25 +344,19 @@ class DrawingLookupTest(unittest.TestCase):
             self.assertFalse(geometry.contains(cell, [.48, .28, .04, .04]))
             self.assertGreaterEqual(len(geometry.outline(cell)), 6)
 
-    def test_align_same_floor_only_with_consistent_distributed_landmarks(self):
-        def reference(dx, dy, last=.6):
-            return landmarks({"text": [line("配电房", .15+dx, .25+dy), line("值班室", .45+dx, .45+dy),
-                                       line("储油间", last+dx, .65+dy)]}, Plan(1000, 800))
-        first = {"discipline": "消防", "page": 1, "building": "A", "floor": "一层",
-                 "box": [.45, .43, .08, .05], "outline": [[.45, .43], [.53, .43], [.53, .48], [.45, .48]]}
-        second = {**first, "discipline": "建筑", "floor": "首层"}
-        refs = {("F", 1): reference(.03, .04), ("A", 1): reference(0, 0)}
-        pairs = [(first, "F"), (second, "A")]
-        ((key, hits, frames),) = plan_groups(pairs, refs)
-        self.assertEqual(key, ("F", 1))
-        self.assertEqual(len(hits), 2)
-        self.assertAlmostEqual(frames[1][0][0], .48)
-        self.assertAlmostEqual(frames[1][0][1], .47)
-        self.assertEqual(second["outline"][0], [.45, .43])
-        for changes in [{"floor": "二层"}, {"building": "B"}]:
-            self.assertEqual(len(list(plan_groups([pairs[0], ({**second, **changes}, "A")], refs))), 2)
-        refs["A", 1] = reference(0, 0, .5)
-        self.assertEqual(len(list(plan_groups(pairs, refs))), 2)
+    def test_frames_stay_on_their_source_sheet_even_when_plans_align(self):
+        base = {"discipline": "给排水", "floor": "首层", "building": "A", "page": 1, "member": "F.pdf",
+                "outline": [[.3, .4], [.5, .4], [.5, .6], [.3, .6]]}
+        fire = {**base, "term": GAS}
+        valve = {**base, "term": VALVE, "hint": "房间定位", "focus": [.4, .5]}
+        arch = {**valve, "discipline": "建筑", "member": "A.pdf"}
+        pairs = [(fire, "F"), (arch, "A"), (valve, "F")]
+        self.assertEqual(len(combine_plans(pairs)), 3)
+        groups = list(plan_groups(pairs + [({**arch, "page": 2}, "A")]))
+        self.assertEqual([key for key, _, _ in groups], [("F", 1), ("A", 1), ("A", 2)])
+        self.assertEqual(groups[0][1], [fire, valve])
+        self.assertEqual(groups[1][1], [arch])
+        self.assertEqual(groups[1][2], [arch["outline"]])
 
     def make_fixture(self, folder):
         fields = ["状态", "输出相对路径", "判断单体", "判断专业", "整理图名", "整理图号", "原PDF页码"]

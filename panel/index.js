@@ -1,6 +1,6 @@
 import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
-import { createDrawingVision } from './drawing-vision.js';
+import { createDrawingVision, createLookupVision } from './drawing-vision.js';
 import { createUpdater } from './update.js';
 import {
   createJob, createLookup, downloadArtifact, exportJob, getJob, getPhase, hasActiveJobs, jobSources, listHistoricalFiles, listJobs,
@@ -59,7 +59,7 @@ async function handleCommand(ctx, { agent, rawInput }, updateOnly = false) {
       case 'phase': payload = await getPhase(args.kind, args.id); break;
       case 'sources': payload = await jobSources(args.kind, args.id); break;
       case 'start': payload = await createJob(args, { allowExternal: true, readVision: createDrawingVision(ctx) }); break;
-      case 'lookup': payload = await createLookup(args); break;
+      case 'lookup': payload = await createLookup(args, createLookupVision(ctx)); break;
       case 'retry-drawings': payload = await retryDrawingJob(args.id, createDrawingVision(ctx)); break;
       case 'export': payload = await exportJob(args); break;
       case 'reveal': await openArtifact(args); payload = { opened: true }; break;

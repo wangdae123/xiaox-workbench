@@ -120,12 +120,15 @@ function startWorker(dir, operation, options, readVision) {
     const lines = createInterface({ input: child.stdout });
     child.once('close', () => { controller.abort(); lines.close(); });
     lines.on('line', async line => {
-      let result;
+      let result, requestId;
       try {
-        result = await readVision(JSON.parse(line), controller.signal);
+        const request = JSON.parse(line);
+        requestId = request.requestId;
+        result = await readVision(request, controller.signal);
       } catch {
         result = { unavailable: true };
       }
+      if (requestId !== undefined) result = { ...result, requestId };
       if (!controller.signal.aborted && child.stdin.writable) child.stdin.write(JSON.stringify(result) + '\n');
     });
     child.stdin.write(JSON.stringify(options) + '\n');
@@ -186,7 +189,7 @@ function readingDrawings(dir) {
   return [...running.values()].some(ticket => ticket.sourceDir === dir);
 }
 
-export async function createLookup({ sourceId, terms, scope = '' }) {
+export async function createLookup({ sourceId, terms, scope = '' }, readVision) {
   if (!lookupEnabled) throw Error('图纸查找仅适用于 Mac 版。');
   const sourceDir = batchDir('drawings', sourceId);
   const targets = lookupWords(terms);
@@ -213,7 +216,7 @@ export async function createLookup({ sourceId, terms, scope = '' }) {
       terms: targets, scope: filters, status: 'running', createdAt: new Date().toISOString() };
     await mkdir(dir, { recursive: true, mode: 0o700 });
     await writeJob(dir, state);
-    queue(dir, state, 'process', { archives, manifest }, undefined, undefined, sourceDir);
+    queue(dir, state, 'process', { archives, manifest }, undefined, readVision, sourceDir);
     return state;
   });
 }

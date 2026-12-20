@@ -6,13 +6,13 @@ import re
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass, field
-from statistics import median
 
 from drawing_geometry import center, enclosing
 
 GAS = "气体灭火系统"
 WINDOW = "防火窗"
 PUMP = "消防水泵房"
+GENERATOR = "发电机房"
 VALVE = "报警阀间"
 FIRE_LIFT = "消防电梯机房"
 ROOF_LEVEL = r"屋(?:面|顶)层?|天面层?|(?<!吊)顶层|机房层"
@@ -23,6 +23,7 @@ PATTERNS = {
     GAS: r"气体灭火|气灭系统|七氟丙烷|七[气氟]丙[烷院]灭火|二氧化碳灭火|(?<![a-z])(?:ig-?(?:541|100|55|01)|fm-?200)(?!\d)",
     WINDOW: rf"防火窗|防火玻璃窗|{FC}",
     PUMP: r"消防(?:给水|供水|水)?泵房|消防水池(?:与|和|及|、)(?:消防)?水?泵房",
+    GENERATOR: r"(?:柴油)?发电机(?:组)?[房室间]|柴发(?:机(?:组)?)?[房室间]",
     VALVE: r"(?:湿式|干式|雨淋|预作用|干湿式)?报警阀组?[间室房]?",
     "排烟风机房": r"排烟(?:兼排风|排风)?风?机房|排风兼排烟风?机房|排烟风机室",
     "送风机房": r"(?<!加压)(?<!正压)送风风?机[房室]",
@@ -30,7 +31,7 @@ PATTERNS = {
     "补风机房": r"补风风?机[房室]|补风间",
     FIRE_LIFT: r"(?<!非)(?:消防(?:员)?电?梯|消梯|消防兼客梯)(?:兼(?:客|货)梯)?(?:#?\d+#?)?机[房室]",
 }
-TRADITIONAL = str.maketrans("氣體滅統風機間煙壓級補電綜變報閥濕組", "气体灭统风机间烟压级补电综变报阀湿组")
+TRADITIONAL = str.maketrans("氣體滅統風機間煙壓級補電綜變報閥濕組發", "气体灭统风机间烟压级补电综变报阀湿组发")
 
 
 def normalize(text: str) -> str:
@@ -39,8 +40,15 @@ def normalize(text: str) -> str:
 
 def lookup_terms(terms):
     """An additional keyword may be a synonym of a selected category."""
-    return list(dict.fromkeys(VALVE if re.fullmatch(PATTERNS[VALVE], normalize(term)) else term
-                              for term in terms))
+    def canonical(term):
+        text = normalize(term)
+        for category in (VALVE, GENERATOR):
+            if re.fullmatch(PATTERNS[category], text):
+                return category
+        if re.fullmatch(PATTERNS[GAS], text):
+            return GAS
+        return term
+    return list(dict.fromkeys(map(canonical, terms)))
 
 
 def is_window_table(sheet):
@@ -87,16 +95,18 @@ def sheet_terms(sheet, terms, highest=None):
     plan = is_plan(name)
     result = []
     for term in terms:
-        if term == GAS:
-            if (plan and re.search(r"消防|消火栓", name) and discipline not in ("电气", "暖通")
+        if term == GAS or re.search(PATTERNS[GAS], normalize(term)):
+            water = discipline in ("给排水", "给水排水", "消防", "消防给水", "水施", "待确认专业", "未分类", "")
+            if (water and plan and re.search(r"消防|消火栓|气体灭火", name)
                     and not re.search(r"报警|照明|消防电|消防疏散|防火分区|消防车", name)):
                 result.append(term)
         elif term == WINDOW:
             if plan and discipline in ("建筑", "装修", "装饰"):
                 result.append(term)
         elif term == VALVE:
-            if plan and (discipline in ("建筑", "装修", "装饰", "给排水", "消防") or
-                         re.search(r"喷淋|自喷|喷水|雨淋|消火栓|报警阀|消防平面", name)):
+            if plan and (discipline in ("建筑", "装修", "装饰", "给排水", "给水排水", "消防", "水施", "消防给水") or
+                         (discipline in ("待确认专业", "未分类", "") and
+                          re.search(r"喷淋|自喷|喷水|雨淋|消火栓|报警阀|消防平面", name))):
                 result.append(term)
         elif term == FIRE_LIFT:
             if discipline == "建筑" and plan and (re.search(ROOF_LEVEL, name) or
@@ -387,7 +397,7 @@ def floor_number(label):
 
 
 def combine_plans(pairs):
-    """Collapse duplicate sheets and matching window stacks, preserving all drawing references."""
+    """Deduplicate repeated locations only within the same discipline."""
     result = []
 
     def priority(pair):
@@ -399,6 +409,7 @@ def combine_plans(pairs):
         floor = floor_number(hit["floor"])
         for prev, _ in result:
             if (prev["term"] != hit["term"] or prev["building"] != hit["building"]
+                    or prev.get("discipline") != hit.get("discipline")
                     or not hit["floor"] or prev["member"] == hit["member"]):
                 continue
             prior = floor_number(prev.get("lastFloor", prev["floor"]))
@@ -430,65 +441,10 @@ def combine_plans(pairs):
     return result
 
 
-def landmarks(page, plan):
-    """Unique room labels in PDF points, excluding legends and title blocks."""
-    labels = {}
-    for name, box in _room_labels(page):
-        x, y = center(box)
-        if x < .05 or x > .92 or y < .10 or y > .95:
-            continue
-        key = normalize(name)
-        labels[key] = None if key in labels else (x * plan.width, y * plan.height)
-    return plan, {key: point for key, point in labels.items() if point}
-
-
-def _project(group, source, target):
-    """Only transfer outlines when dispersed room names verify a common translation."""
-    src, a = source
-    dest, b = target
-    keys = a.keys() & b.keys()
-    if len(keys) < 3:
-        return None
-    dx, dy = (median(b[k][i] - a[k][i] for k in keys) for i in (0, 1))
-    agreed = [a[k] for k in keys if math.dist((a[k][0] + dx, a[k][1] + dy), b[k]) <= 5]
-    if len(agreed) < max(3, .7 * len(keys)):
-        return None
-    xs, ys = zip(*agreed)
-    if min(max(xs) - min(xs), max(ys) - min(ys)) < .08 * min(src.width, src.height):
-        return None
-    frames = []
-    for hit in group:
-        x, y = center(hit["box"])
-        if min(math.dist((x * src.width, y * src.height), p) for p in agreed) > .25 * min(src.width, src.height):
-            return None
-        points = [[(u * src.width + dx) / dest.width, (v * src.height + dy) / dest.height]
-                  for u, v in hit["outline"]]
-        if not all(0 <= v <= 1 for point in points for v in point):
-            return None
-        frames.append(points)
-    return frames
-
-
-def plan_groups(pairs, references):
-    """Keep the original source for panel previews, even for transferred marks."""
+def plan_groups(pairs):
+    """Every frame stays on the PDF and page where its evidence was read."""
     pages = defaultdict(list)
     for hit, path in pairs:
         pages[path, hit["page"]].append(hit)
-    floors = defaultdict(list)
-    for key, group in sorted(pages.items(), key=lambda item: -len(item[1])):
-        first = group[0]
-        level = floor_number(first["floor"]) or first["floor"]
-        floor = first["building"], level
-        for target, hits, frames in floors[floor]:
-            if (not all(floor) or key[0] == target[0] or first["discipline"] == hits[0]["discipline"]
-                    or "、" in first["floor"]):
-                continue
-            projected = _project(group, references[key], references[target])
-            if projected:
-                hits.extend(group)
-                frames.extend(projected)
-                break
-        else:
-            floors[floor].append((key, group, [hit["outline"] for hit in group]))
-    for floor in sorted(floors, key=lambda item: (item[0], item[1] if isinstance(item[1], int) else 10000)):
-        yield from floors[floor]
+    for key, hits in pages.items():
+        yield key, hits, [hit["outline"] for hit in hits]

@@ -5,7 +5,6 @@ import csv
 import json
 import re
 import shutil
-import subprocess
 import tempfile
 import unicodedata
 import zipfile
@@ -13,11 +12,11 @@ from collections import defaultdict
 from contextlib import ExitStack
 from pathlib import Path
 
-from pdf_reader import reader_command
+from lookup_vision import ModelUnavailable, read_pages
 
 from drawing_geometry import plan_geometry
-from lookup_rules import (FIRE_LIFT, PATTERNS, ROOF_LEVEL, VALVE, WINDOW, WindowIndex, combine_plans,
-                          consolidate, is_note, is_schedule, is_window_table, landmarks, lookup_terms, normalize, plan_groups,
+from lookup_rules import (FIRE_LIFT, GENERATOR, PATTERNS, ROOF_LEVEL, VALVE, WINDOW, WindowIndex, combine_plans,
+                          consolidate, is_note, is_schedule, is_window_table, lookup_terms, normalize, plan_groups,
                           sheet_terms, top_floors, window_match)
 
 
@@ -68,14 +67,6 @@ def selected_rows(manifest: Path, scope: list[str], terms: list[str]) -> list[di
     return sorted(result, key=lambda item: not item[1])
 
 
-def read_pages(path: Path) -> list[dict]:
-    proc = subprocess.run([*reader_command(), "lookup", str(path)], capture_output=True, timeout=600, check=True)
-    pages = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
-    if not pages or any(not isinstance(page, dict) or "ocr" not in page for page in pages):
-        raise ValueError("图面读取器需要更新，请重新安装小X的图纸依赖。")
-    return pages
-
-
 def overlaps(a: dict, b: dict) -> bool:
     for axis, size in (("x", "width"), ("y", "height")):
         shared = min(a[axis] + a[size], b[axis] + b[size]) - max(a[axis], b[axis])
@@ -85,7 +76,7 @@ def overlaps(a: dict, b: dict) -> bool:
 
 
 def lift_ocr(text):
-    # Vision sometimes reads the 梯 in 电梯 as 棉 or 様. The fire-lift
+    # OCR sometimes reads the 梯 in 电梯 as 棉 or 様. The fire-lift
     # matcher still requires both a fire designation and a machine room.
     return re.sub(r"电[棉様]", "电梯", text)
 
@@ -96,16 +87,19 @@ def joined_labels(lines: list[dict], *, ocr=False):
     if ocr:
         parts = [(lift_ocr(name), item) for name, item in parts]
     endings = [(name, item) for name, item in parts if name in {
-        "泵房", "水泵房", "机房", "电梯机房", "风机房", "送风机房", "灭火系统", "防火窗", "灭火装置",
+        "泵房", "水泵房", "机房", "电梯机房", "发电机房", "机组房", "房", "风机房", "送风机房", "灭火系统", "防火窗", "灭火装置",
     } or re.fullmatch(r"(?:报警)?阀组?[间室房]?|间|组", name) or (ocr and name == "报警周")]
     for name, top in parts:
         valve = re.fullmatch(r"(?:湿式|干式|雨淋|预作用)(?:报警阀?)?|报警阀?", name)
         if name not in {"消防", "消防水", "排烟", "排烟风", "送风", "补风", "正压", "加压", "加压送风", "正压送风",
+                        "柴油", "柴油发电", "发电", "柴发", "柴油发电机", "发电机", "柴油发电机组",
                         "消防电梯", "消防梯", "消梯", "消防员电梯", "气体", "七氟丙烷", "甲级", "乙级", "丙级"} and not valve:
             continue
         for suffix, bottom in endings:
             combined = name + suffix
-            # Require the aligned wet-system label before correcting Vision's 周/阀 confusion.
+            if suffix in ("房", "机组房", "发电机房") and not re.fullmatch(PATTERNS[GENERATOR], combined):
+                continue
+            # Require the aligned wet-system label before correcting OCR's 周/阀 confusion.
             if ocr and combined == "湿式报警周":
                 combined = "湿式报警阀"
             if valve and not re.fullmatch(PATTERNS[VALVE], combined):
@@ -124,7 +118,7 @@ def joined_labels(lines: list[dict], *, ocr=False):
 
 
 def page_hits(page: dict, terms: list[str], drawing_title: str = "", window_codes=()) -> list[dict]:
-    # The same annotation can occur in adjacent tiles and in the PDF text layer.
+    # Overlapping model crops can contain the same annotation.
     found = defaultdict(list)
     result = []
     needles = {term: re.compile(PATTERNS.get(term, re.escape(normalize(term)))) for term in terms}
@@ -139,6 +133,9 @@ def page_hits(page: dict, terms: list[str], drawing_title: str = "", window_code
                 candidate = re.sub(r"[()、/]", "", text) if term.endswith("机房") else text
                 if term == FIRE_LIFT and source == "ocr":
                     candidate = lift_ocr(candidate)
+                if term == GENERATOR and re.search(
+                        r"控制室|烟井|风井|烟道|风管|储油|油箱|油泵|排烟口|进风口|排风口|送风口|配电|详见|通往|排水|送至|引自|上方|下方|[房室间]门|[房室间]内|[房室间]外", candidate):
+                    continue
                 if term == VALVE:
                     if source == "ocr":
                         candidate = candidate.replace("湿式报警周", "湿式报警阀")
@@ -156,11 +153,11 @@ def page_hits(page: dict, terms: list[str], drawing_title: str = "", window_code
                 hint = "说明或图表" if reference else "图面标注"
                 found[term].append(line)
                 result.append({"term": term, "evidence": evidence,
-                               "method": label, "hint": hint, "box": [line[k] for k in ("x", "y", "width", "height")]})
+                               "method": page.get("method", label), "hint": hint, "box": [line[k] for k in ("x", "y", "width", "height")]})
     return result
 
 
-def _load_sheet(detail, members, pdf):
+def _load_sheet(detail, members, pdf, vision, targets, schedule, codes, progress):
     name = detail["member"]
     if not name.lower().endswith(".pdf"):
         raise ValueError("非 PDF，未读取")
@@ -172,10 +169,10 @@ def _load_sheet(detail, members, pdf):
         raise ValueError("单张 PDF 大于 1 GB，未读取")
     with archive.open(item) as source, pdf.open("wb") as output:
         shutil.copyfileobj(source, output)
-    return read_pages(pdf)
+    return read_pages(pdf, vision, targets, schedule, codes, progress)
 
 
-def lookup(job: Path, state: dict, config: dict, progress) -> dict:
+def lookup(job: Path, state: dict, config: dict, progress, *, read_vision=None) -> dict:
     from lookup_report import write_bundle
     from room_geometry import room_layout
 
@@ -184,7 +181,6 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
     if not rows:
         raise ValueError("没有已整理且符合查找条件的图纸，请检查专业、图名和范围。")
     observations, issues = [], []
-    references = {}
     scanned = 0
     schedules = defaultdict(WindowIndex)
     considered = 0
@@ -204,11 +200,18 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
                 if not targets:
                     continue
             considered += 1
-            progress({"index": index, "total": len(rows), "title": detail["title"], "hits": len(observations)})
+            step = {"index": index, "total": len(rows), "title": detail["title"], "hits": len(observations)}
+            progress(step)
             pdf = scratch / f"sheet-{index}.pdf"
             try:
-                pages = _load_sheet(detail, members, pdf)
-            except (OSError, RuntimeError, ValueError, zipfile.BadZipFile, subprocess.SubprocessError) as exc:
+                pages = _load_sheet(detail, members, pdf, read_vision, targets, schedule, gate.codes,
+                                    lambda info: progress({**step, **info}))
+            except ModelUnavailable as exc:
+                if not scanned:
+                    raise
+                issues.append({**detail, "issue": f"{exc} 本图及后续图纸未读取。"})
+                break
+            except (OSError, RuntimeError, ValueError, zipfile.BadZipFile) as exc:
                 if table:
                     gate.read({}, table=True, incomplete=True)
                 issue = str(exc) if type(exc) is ValueError else "图面读取失败，请查看原图"
@@ -218,8 +221,8 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
                 entry = {**detail, "page": page_number}
                 issue = ""
                 if page.get("incomplete"):
-                    issue = "图面识别不完整，请查看原图"
-                elif not page.get("ocr") and not page.get("text"):
+                    issue = page.get("issue") or "图面识别不完整，请查看原图"
+                elif not page.get("modelRead") and not page.get("ocr") and not page.get("text"):
                     issue = "未读到文字，请查看原图"
                 if schedule:
                     gate.read(page, table, bool(issue))
@@ -229,13 +232,15 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
                     needs_walls = any(c["term"] != WINDOW and c["hint"] != "说明或图表" for c in candidates)
                     layout = room_layout(pdf, page_number) if needs_walls else None
                     matches = consolidate(candidates, page, entry, plan, layout)
-                    if matches:
-                        references[pdf, page_number] = landmarks(page, plan)
                     observations.extend(({**entry, **match}, pdf) for match in matches)
                     del layout
                 scanned += 1
                 if issue:
+                    if page.get("stopped"):
+                        issue += " 本页未读完，后续页面和图纸未读取。"
                     issues.append({**entry, "issue": issue})
+            if pages and pages[-1].get("stopped"):
+                break
             if not observations or observations[-1][1] != pdf:
                 pdf.unlink(missing_ok=True)
         if not scanned:
@@ -244,7 +249,7 @@ def lookup(job: Path, state: dict, config: dict, progress) -> dict:
         directory.mkdir(parents=True, exist_ok=True)
         filename = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", state["project"])
         bundle = directory / f"{filename}_消防设备与特殊部位标框图纸.zip"
-        groups = plan_groups(combine_plans(observations), references)
+        groups = plan_groups(combine_plans(observations))
         hits, plans = write_bundle(bundle, groups, issues)
     return {"status": "partial" if issues or state.get("sourcePartial") else "completed", "progress": None,
             "terms": terms, "issues": issues,
