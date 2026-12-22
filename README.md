@@ -42,3 +42,7 @@ Mac 版整理完成后可点「查找设备与部位」，或在「图纸查找�
 - Mac 和 Windows 分别通过 `requirements-macos.txt` 和 `requirements-windows.txt` 安装依赖，共用依赖见 `requirements.txt`。7z/RAR 支持本机 7-Zip 或 bsdtar。XLS 写入器使用 JDK、Maven 和本机 Maven 缓存。需要处理旧 Word `.doc` 时，需安装 LibreOffice。
 
 仓库内的设备清单模板保留表头、样式和数据验证，便于生成原生 `.xls`。各台设备的原件副本、批次记录、成品和运行配置保存在本机。
+
+## 版本与开发
+
+在首页左下角「更新」下方查看当前运行的版本。查看[版本记录](CHANGELOG.md)或[小X 的 Git 操作指南与对话示例](docs/git-guide.md)。一键更新读取 GitHub 的 main 分支，开发分支和单独的标签不会触发用户更新。
