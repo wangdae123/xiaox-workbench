@@ -12,6 +12,7 @@ import { createUpdater } from '../panel/update.js';
 const windows = process.platform === 'win32';
 const installer = windows ? 'install-windows.ps1' : 'install-macos.sh';
 const marker = '.xiaox-install-pending';
+const { version } = JSON.parse(await readFile(new URL('../panel/package.json', import.meta.url), 'utf8'));
 
 function git(cwd, ...args) {
   return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -59,6 +60,7 @@ test('updater checks and fast-forwards, preserving unrelated local changes and h
   const { origin, checkout, source, commit } = await fixture(t);
   let busy = true;
   const updater = createUpdater(checkout, { source, isBusy: () => busy });
+  assert.equal(updater.status().version, version);
   assert.throws(() => updater.start(), /当前批次/u);
   busy = false;
   assert.equal(updater.start().phase, 'checking');
@@ -72,6 +74,7 @@ test('updater checks and fast-forwards, preserving unrelated local changes and h
 
   const status = await finish(updater);
   assert.equal(status.phase, 'restart', status.message);
+  assert.equal(status.version, version);
   assert.equal(git(checkout, 'rev-parse', 'HEAD'), revision);
   assert.equal(await readFile(join(checkout, 'client.js'), 'utf8'), 'second version');
   assert.equal(await readFile(join(checkout, 'local-rule.md'), 'utf8'), 'local edit');
@@ -97,6 +100,7 @@ test('updater leaves conflicting files in place and retries a failed installer a
   updater.start();
   const failed = await finish(updater);
   assert.equal(failed.phase, 'error');
+  assert.equal(failed.version, version);
   assert.match(failed.message, /依赖安装失败/u);
   assert.equal(git(checkout, 'rev-parse', 'HEAD'), revision);
   const reopened = createUpdater(checkout, { source });

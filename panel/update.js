@@ -1,10 +1,12 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { realpath, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 
 const exec = promisify(execFile);
+// Keep showing the loaded version until DSH restarts after an update.
+const { version } = JSON.parse(readFileSync(new URL('./package.json', import.meta.url), 'utf8'));
 const upstream = 'https://github.com/wangdae123/xiaox-workbench.git';
 const windows = process.platform === 'win32';
 const installerName = windows ? 'install-windows.ps1' : 'install-macos.sh';
@@ -49,9 +51,9 @@ export function createUpdater(workspace, { source = upstream, isBusy = () => fal
   };
 
   let status = existsSync(marker)
-    ? { phase: 'error', message: '上次更新的依赖还未安装完成，请重试。' }
-    : { phase: 'idle', message: '' };
-  const setStatus = phase => { status = { phase, message: statusText[phase] }; };
+    ? { version, phase: 'error', message: '上次更新的依赖还未安装完成，请重试。' }
+    : { version, phase: 'idle', message: '' };
+  const setStatus = phase => { status = { version, phase, message: statusText[phase] }; };
   const updating = () => ['checking', 'installing'].includes(status.phase);
 
   async function install() {
@@ -160,7 +162,7 @@ export function createUpdater(workspace, { source = upstream, isBusy = () => fal
       if (updating() || status.phase === 'restart') return status;
       if (isBusy()) throw Error('请等当前批次或文件操作结束后再更新。');
       setStatus('checking');
-      update().catch(error => { status = { phase: 'error', message: error.message }; });
+      update().catch(error => { status = { version, phase: 'error', message: error.message }; });
       return status;
     },
   };

@@ -998,15 +998,16 @@ window.__ModuleLoader__.load({
       }, [invoke, isOpen, shouldCheck]);
 
       async function update() {
-        setStatus({ phase: 'requesting', message: '正在检查 GitHub 更新…' });
+        setStatus({ version: status?.version, phase: 'requesting', message: '正在检查 GitHub 更新…' });
         try { setStatus(await invoke({ action: 'update' })); }
-        catch (error) { setStatus({ phase: 'error', message: error.message }); }
+        catch (error) { setStatus({ version: status?.version, phase: 'error', message: error.message }); }
       }
 
       return h('div', { className: 'fc-update' },
         button(h(React.Fragment, null, icon('update', 15), '更新'), update, {
           disabled: disabled || updating || phase === 'requesting' || phase === 'restart',
         }),
+        status?.version ? h('p', null, `当前版本 v${status.version}`) : null,
         h('p', { role: 'status' }, status?.message || null));
     }
 
