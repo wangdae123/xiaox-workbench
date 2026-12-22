@@ -108,3 +108,57 @@ test('updater leaves conflicting files in place and retries a failed installer a
   assert.equal((await readFile(join(checkout, 'installed.txt'), 'utf8')).trim(), 'ready');
   assert.equal(existsSync(join(checkout, marker)), false);
 });
+
+test('Mac merges independent edits in one source file without touching local history', { skip: process.platform !== 'darwin' }, async t => {
+  const { origin, checkout, source, commit } = await fixture(t);
+  const original = ['one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine'].join('\n') + '\n';
+  await writeFile(join(origin, 'client.js'), original);
+  commit('base lines');
+  git(checkout, 'pull', '--ff-only');
+  const update = original.replace('one', 'github');
+  await writeFile(join(origin, 'client.js'), update);
+  const revision = commit('remote feature');
+  await writeFile(join(checkout, 'local-rule.md'), 'saved work');
+  git(checkout, 'stash', 'push', '-m', 'previous stash');
+  const saved = git(checkout, 'stash', 'list');
+  await writeFile(join(checkout, 'client.js'), original.replace('nine', 'local fast mode'));
+  await writeFile(join(checkout, 'custom.py'), 'untracked');
+  await writeFile(join(checkout, 'local-rule.md'), 'other change');
+  const updater = createUpdater(checkout, { source });
+  updater.start();
+  const status = await finish(updater);
+  assert.equal(status.phase, 'restart', status.message);
+  assert.equal(git(checkout, 'rev-parse', 'HEAD'), revision);
+  assert.equal(await readFile(join(checkout, 'client.js'), 'utf8'), update.replace('nine', 'local fast mode'));
+  assert.equal(await readFile(join(checkout, 'custom.py'), 'utf8'), 'untracked');
+  assert.equal(await readFile(join(checkout, 'local-rule.md'), 'utf8'), 'other change');
+  assert.equal(await readFile(join(checkout, 'batches', '历史文件.txt'), 'utf8'), 'history');
+  assert.equal(git(checkout, 'stash', 'list'), saved);
+});
+
+test('Mac keeps conflicting changes, staged work and untracked collisions intact', { skip: process.platform !== 'darwin' }, async t => {
+  const { origin, checkout, source, initial, commit } = await fixture(t);
+  await writeFile(join(checkout, 'client.js'), 'local edit');
+  await writeFile(join(origin, 'client.js'), 'remote edit');
+  commit('same line');
+  const updater = createUpdater(checkout, { source });
+  for (const stage of ['conflict', 'staged', 'untracked']) {
+    if (stage === 'staged') git(checkout, 'add', 'client.js');
+    if (stage === 'untracked') {
+      git(checkout, 'restore', '--staged', 'client.js');
+      await writeFile(join(checkout, 'new.py'), 'my file');
+      await writeFile(join(origin, 'new.py'), 'remote file');
+      commit('untracked collision');
+    }
+    const before = git(checkout, 'status', '--porcelain');
+    updater.start();
+    const state = await finish(updater);
+    assert.equal(state.phase, 'error');
+    assert.match(state.message, /client\.js/u);
+    assert.equal(git(checkout, 'rev-parse', 'HEAD'), initial);
+    assert.equal(git(checkout, 'status', '--porcelain'), before);
+    assert.equal(git(checkout, 'stash', 'list'), '');
+    assert.equal(await readFile(join(checkout, 'client.js'), 'utf8'), 'local edit');
+    if (stage === 'untracked') assert.equal(await readFile(join(checkout, 'new.py'), 'utf8'), 'my file');
+  }
+});

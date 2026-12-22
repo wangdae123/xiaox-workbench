@@ -63,6 +63,53 @@ export function createUpdater(workspace, { source = upstream, isBusy = () => fal
     }).catch(error => { throw report(error, '依赖安装失败，请点「更新」重试。'); });
   }
 
+  async function fastForward(previous, latest, paths) {
+    const merge = option => git('merge', '--ff-only', option, '--no-overwrite-ignore', latest);
+    try {
+      await merge('--no-autostash');
+      return;
+    } catch (error) {
+      if (process.platform !== 'darwin') {
+        throw report(error, '无法合入更新。若本机有同名文件改动，请先保留好这些改动。');
+      }
+      if (await git('rev-parse', 'HEAD') !== previous) throw error;
+    }
+
+    // Only retry ordinary edits to tracked source files. Never stash staged work,
+    // deletions or new files that would be replaced by the incoming checkout.
+    const local = (await git('diff', '--name-only', '-z', 'HEAD')).split('\0').filter(Boolean);
+    const overlap = local.filter(name => paths.includes(name));
+    const newFiles = (await git('ls-files', '--others', '-z', '--', ...paths)).split('\0').filter(Boolean);
+    const affected = [...overlap, ...newFiles].slice(0, 8).join('、') || '工作区';
+    if (!overlap.length || newFiles.length || overlap.some(name => !/\.(?:js|mjs|py|md)$/u.test(name))
+        || await git('diff', '--cached', '--name-only', '-z')
+        || await git('diff', '--diff-filter=m', '--name-only', '-z')
+        || await git('diff', '--diff-filter=m', '--name-only', '-z', previous, latest, '--', ...overlap)) {
+      throw Error(`无法自动合入更新，请先核对本机的 ${affected}。`);
+    }
+
+    // Both commands preview the result without changing the checkout or the stash list.
+    const snapshot = await git('stash', 'create', '小X更新前的本机改动');
+    if (!snapshot) throw Error('本机文件已变化，请重新检查更新。');
+    const expected = await git('merge-tree', '--write-tree', latest, snapshot).catch(() => {
+      throw Error(`无法安全合入 ${affected}。本机文件已保留，请核对冲突后重试。`);
+    });
+    if (!/^[a-f0-9]{40,64}$/u.test(expected)) throw Error('无法验证合入结果，已停止更新。');
+    try {
+      await git('diff', '--quiet', snapshot);
+      await git('diff', '--cached', '--quiet', previous);
+      if (await git('rev-parse', 'HEAD') !== previous) throw Error();
+    } catch {
+      throw Error('检查过程中本机文件已变化，请重新检查更新。');
+    }
+    await merge('--autostash');
+    // Git can report success even if restoring the local edits failed.
+    if (await git('ls-files', '-u') || await git('diff', '--name-only', '-z', expected)) {
+      await git('stash', 'store', '-m', '小X更新前的本机改动', snapshot);
+      throw Error('合入结果与预检不一致。更新前的本机改动已存入 Git 暂存栈，请核对后再操作。');
+    }
+  }
+
   async function update() {
     const top = await git('rev-parse', '--show-toplevel').catch(error => {
       if (error.code === 'ENOENT') throw Error('找不到 Git，请安装 Git 后重试。');
@@ -85,16 +132,12 @@ export function createUpdater(workspace, { source = upstream, isBusy = () => fal
     }
     await git('merge-base', '--is-ancestor', previous, latest)
       .catch(() => { throw Error('本机和 GitHub 的提交已分叉，无法自动更新。'); });
-    const paths = await git('diff', '--name-only', '-z', previous, latest);
-    const prepare = pending || needsInstaller(paths.split('\0'));
+    const paths = (await git('diff', '--no-renames', '--name-only', '-z', previous, latest)).split('\0').filter(Boolean);
+    const prepare = pending || needsInstaller(paths);
     setStatus('installing');
     if (prepare && !pending) await writeFile(marker, latest, { flag: 'wx', mode: 0o600 });
     try {
-      if (previous !== latest) {
-        await git('merge', '--ff-only', '--no-autostash', '--no-overwrite-ignore', latest).catch(error => {
-          throw report(error, '无法合入更新。若本机有同名文件改动，请先保留好这些改动。');
-        });
-      }
+      if (previous !== latest) await fastForward(previous, latest, paths);
     } catch (error) {
       if (prepare && !pending && await git('rev-parse', 'HEAD') === previous) await unlink(marker);
       throw error;
