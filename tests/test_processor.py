@@ -66,6 +66,13 @@ class BuildingSeparationTests(unittest.TestCase):
             )
             self.assertEqual((building, discipline), (f"{number}#厂房", "建筑"))
 
+    def test_nested_discipline_folders_override_the_package_wrapper(self):
+        for discipline in ("装修", "电气", "给排水", "暖通"):
+            path = f"商业1-装修PDF图纸/商业1_{discipline}_商业1/建筑会签资料/图纸一.pdf"
+            with self.subTest(path=path):
+                self.assertEqual(processor._parse_member_context(path)[1], discipline)
+        self.assertEqual(processor._parse_member_context("装修/商业1_电气_商业1/图纸一.pdf")[1], "电气")
+
     def test_two_buildings_keep_all_four_disciplines(self):
         titles = {
             "建筑": "首层平面图",
@@ -691,6 +698,8 @@ class TitleblockProcessingTests(unittest.TestCase):
         sheet = "首层消防平面图\n参见消防设计专篇\n工程名称：研发楼\n建设单位：甲公司"
         with patch.object(processor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, sheet)):
             self.assertEqual(processor._continuous_pdf_title(path), "")
+        with patch.object(processor.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, "第1页\n照 度 计 算 书\n1.房间参数")):
+            self.assertEqual(processor._continuous_pdf_title(Path("商业1_13_DQ-13_照度计算书.pdf")), "照度计算书")
 
     def test_fire_design_description_volume_is_preserved_before_splitting(self):
         from unittest.mock import patch

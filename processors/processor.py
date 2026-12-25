@@ -1211,6 +1211,9 @@ def _parse_zip_stem(stem: str) -> tuple[str, str]:
     return _compact_building_name(building) if building else "", discipline
 
 
+_DISCIPLINE_FOLDER_LABELS = {"建筑", "装修", "电气", "给排水", "暖通", "幕墙", "强电", "弱电"}
+
+
 def _parse_member_context(
     member_name: str,
     numeric_building_aliases: dict[str, str] | None = None,
@@ -1218,6 +1221,7 @@ def _parse_member_context(
     parts = list(Path(member_name).parts[:-1])
     building = ""
     discipline = ""
+    explicit_discipline = ""
     numeric_building_aliases = numeric_building_aliases or {}
 
     for part in parts:
@@ -1230,13 +1234,21 @@ def _parse_member_context(
         # An expanded drawing wrapper contains sheet metadata, not a new building.
         if re.match(r"^.+_\d+_[^_]+_", part):
             continue
+        tokens = _split_name_parts(part)
+        explicit_labels = {
+            _discipline_from_text(label)
+            for token in tokens if (label := _norm_for_match(token)) in _DISCIPLINE_FOLDER_LABELS
+        }
         found_discipline = _discipline_from_text(part)
+        if len(explicit_labels) == 1:
+            # A discipline directory may sit inside a project wrapper named 装修.
+            found_discipline = explicit_discipline = next(iter(explicit_labels))
         if found_discipline and not discipline:
             discipline = found_discipline
 
         candidates = [
             token
-            for token in _split_name_parts(part)
+            for token in tokens
             if _discipline_from_text(token) != found_discipline
             and not _is_noise_building_part(token)
             and token not in {"主体", "总包"}
@@ -1250,7 +1262,7 @@ def _parse_member_context(
             if candidate and candidate not in {"主体", "总包"}:
                 building = _prefer_building_name(building, _compact_building_name(candidate))
 
-    return building, discipline
+    return building, explicit_discipline or discipline
 
 
 def _prefer_building_name(current: str, candidate: str) -> str:
@@ -2563,6 +2575,8 @@ def _continuous_pdf_title(path: Path) -> str:
     cover = text[:280]
     lines = [re.sub(r"\s+", "", unicodedata.normalize("NFKC", line))
              for line in result.stdout[:280].splitlines() if line.strip()]
+    if "照度计算书" in lines:
+        return "照度计算书"
     cover_fields = ("工程名称" in cover or "项目名称" in cover) and re.search(r"建设单位|设计单位|设计编号", cover)
     for index, line in enumerate(lines):
         heading = re.fullmatch(r"(?:(建筑)[、,]?)?消防(?:设计)?(说明)?专篇(封面|\([^()]{1,40}\))?", line)
