@@ -25,3 +25,18 @@ def test_image_region():
     bottom = preview(stream.getvalue(), {"region": "右下"})
     assert bottom.size == (400, 200)
     assert bottom.getpixel((0, 0)) == (0, 0, 255)
+
+
+def test_listing_uses_metadata_only(monkeypatch):
+    import sys
+    from wechat_preview import listing_image
+    if sys.platform not in ("darwin", "win32"):
+        pytest.skip("Requires a system Chinese font")
+    from PIL import ImageGrab
+    monkeypatch.setattr(ImageGrab, "grab", lambda: pytest.fail("must not capture a screen"))
+    row = {"name": "教学楼" * 30 + ".zip", "folder": "样例资料/", "time": 1700000000000, "size": 210000000}
+    result = listing_image({"rows": [row] * 10, "title": "文件列表", "note": "第 1 页"})
+    assert result.size == (1240, 1544)
+    assert result.getpixel((1, 1)) != result.getpixel((1, 300))
+    with pytest.raises(ValueError):
+        listing_image({"rows": [row] * 11})

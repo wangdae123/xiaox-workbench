@@ -2,9 +2,63 @@
 import io
 import json
 import math
+import os
 import sys
+from datetime import datetime
+from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+
+def screen_permission(request=False):
+    """Check the responsible Mac application's permission without recording pixels."""
+    import ctypes
+    library = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+    check = library.CGRequestScreenCaptureAccess if request else library.CGPreflightScreenCaptureAccess
+    check.restype = ctypes.c_bool
+    check.argtypes = []
+    return check()
+
+
+def listing_image(listing):
+    """Render only authorized metadata. No Finder windows or desktop pixels."""
+    rows = listing["rows"]
+    if not 1 <= len(rows) <= 10:
+        raise ValueError("列表行数无效")
+    fonts = Path(os.environ.get("SystemRoot", "C:/Windows")) / "Fonts"
+    face = next(p for p in (Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+                            Path("/System/Library/Fonts/STHeiti Light.ttc"),
+                            fonts / "msyh.ttc", fonts / "simsun.ttc") if p.is_file())
+    heading, body, small = (ImageFont.truetype(str(face), size) for size in (44, 32, 25))
+    image = Image.new("RGB", (1240, 264 + 128 * len(rows)), "white")
+    canvas = ImageDraw.Draw(image)
+
+    def fit(text, font, width):
+        if font.getlength(text) <= width:
+            return text
+        end = text[-10:]
+        keep = min(len(text) - 10, 80)
+        while keep > 0 and font.getlength(text[:keep] + "…" + end) > width:
+            keep -= 1
+        return text[:keep] + "…" + end
+
+    canvas.rectangle((0, 0, 1240, 156), fill="#1C304B")
+    canvas.text((44, 23), fit(listing["title"], heading, 1140), font=heading, fill="white")
+    canvas.text((46, 94), fit(listing["note"], small, 1140), font=small, fill="#CCDBEE")
+    for index, row in enumerate(rows, 1):
+        y = 160 + (index - 1) * 128
+        size = row["size"]
+        label = f"{size / 1048576:.1f} MB" if size >= 1048576 else f"{math.ceil(size / 1024)} KB"
+        date = datetime.fromtimestamp(row["time"] / 1000).strftime("%Y-%m-%d %H:%M")
+        canvas.text((44, y + 24), f"{index:02}", font=body, fill="#3465B8")
+        canvas.text((128, y + 20), fit(row["name"], body, 870), font=body, fill="#17263F")
+        canvas.text((1196, y + 22), label, anchor="ra", font=small, fill="#31496B")
+        canvas.text((128, y + 74), fit(row["folder"], small, 745), font=small, fill="#576780")
+        canvas.text((1196, y + 74), date, anchor="ra", font=small, fill="#576780")
+        canvas.line((44, y + 127, 1196, y + 127), fill="#DBE4EF", width=2)
+    footer = listing.get("footer", "回复“发送 1”获取本页第 1 份文件")
+    canvas.text((44, image.height - 70), "小 X    ·    " + footer, font=small, fill="#3465B8")
+    return image
 
 
 def preview(data, options):
@@ -44,13 +98,29 @@ def preview(data, options):
 
 
 if __name__ == "__main__":
+    if sys.argv[1:] in (["--check-screen"], ["--request-screen"]):
+        print(int(screen_permission(sys.argv[1] == "--request-screen")))
+        sys.exit(0)
     options = json.loads(sys.stdin.buffer.readline())
     if "qr" in options:
         import qrcode
         image = qrcode.make(options["qr"], box_size=7, border=4)
+    elif options.get("listing"):
+        image = listing_image(options["listing"])
     elif options.get("screen"):
-        from PIL import ImageGrab
-        image = ImageGrab.grab().convert("RGB")
+        if sys.platform == "darwin":
+            if not screen_permission():
+                sys.exit(42)
+            import subprocess
+            import tempfile
+            with tempfile.TemporaryDirectory() as temp:
+                target = Path(temp) / "screen.png"
+                subprocess.run(["/usr/sbin/screencapture", "-x", "-m", str(target)], check=True, timeout=15)
+                with Image.open(target) as shot:
+                    image = shot.convert("RGB")
+        else:
+            from PIL import ImageGrab
+            image = ImageGrab.grab().convert("RGB")
         image.thumbnail((2400, 2400))
     else:
         image = preview(sys.stdin.buffer.read(), options)

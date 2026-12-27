@@ -10,6 +10,15 @@ import { runtime, workspace } from '../jobs.js';
 import { Notice, bounded, limit } from './ilink.js';
 
 const exec = promisify(execFile);
+const previewScript = join(workspace, 'processors/wechat_preview.py');
+export async function screenPermission(request = false) {
+  if (process.platform !== 'darwin') return null;
+  try {
+    const { stdout } = await exec(runtime, ['-B', previewScript, request ? '--request-screen' : '--check-screen'],
+      { timeout: request ? 60000 : 5000 });
+    return stdout.trim() === '1' ? 'allowed' : 'denied';
+  } catch { return 'unknown'; }
+}
 export async function chooseDirectory() {
   try {
     const { stdout } = process.platform === 'win32'
@@ -27,16 +36,23 @@ export async function chooseDirectory() {
 
 export function render(options, bytes = Buffer.alloc(0), signal) {
   return new Promise((resolve, reject) => {
-    const child = spawn(runtime, ['-B', join(workspace, 'processors/wechat_preview.py')], {
+    const child = spawn(runtime, ['-B', previewScript], {
       windowsHide: true, timeout: 45000, signal, stdio: ['pipe', 'pipe', 'ignore'],
     });
-    const failed = () => reject(new Notice(options.qr ? '无法生成二维码，请检查小 X 的 Python 和 qrcode 依赖。'
-      : '无法截图，请检查页码、格式或系统屏幕录制权限。'));
+    function failed(code) {
+      let message = '无法生成文件截图，请检查页码和格式。';
+      if (options.qr) message = '无法生成二维码，请检查小 X 的 Python 和 qrcode 依赖。';
+      if (options.listing) message = '无法生成列表截图，请检查电脑中的中文字体和小 X 的 Python 环境。';
+      if (options.screen) message = code === 42
+        ? 'macOS 尚未授权录屏。请在电脑的小 X → 微信助手 → 申请截屏权限中操作，授权后完全退出并重开 DSH。'
+        : '电脑截屏失败，请确认电脑已解锁，并检查屏幕录制权限。';
+      reject(new Notice(message));
+    }
     child.once('error', failed);
     child.stdin.on('error', failed);
     const chunks = [];
     child.stdout.on('data', chunk => chunks.push(chunk));
-    child.once('close', code => code === 0 && chunks.length ? resolve(Buffer.concat(chunks)) : failed());
+    child.once('close', code => code === 0 && chunks.length ? resolve(Buffer.concat(chunks)) : failed(code));
     child.stdin.write(JSON.stringify(options) + '\n');
     child.stdin.end(bytes);
   });

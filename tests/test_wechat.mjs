@@ -269,3 +269,67 @@ test('an upload failure retains results and allows an explicit resend', async t 
   await send('结果 1');
   assert.equal(files[0].name, 'result.zip');
 });
+
+test('screen aliases always require a current confirmation, ambiguous requests do not capture', async t => {
+  const { assistant, send, state, texts, files } = await fixture(t);
+  state.preferences.screen = true;
+  let captures = 0;
+  assistant.preview = async ({ screen }) => { assert.equal(screen, true); captures++; return Buffer.from('mock'); };
+  await send('发截图给我');
+  assert.match(texts.at(-1), /列表截图/);
+  for (const text of ['电脑截图', '发张电脑屏幕截图给我', '帮我把当前桌面截个图发来', '截屏']) {
+    await send(text);
+    assert.match(texts.at(-1), /60 秒/);
+  }
+  assert.equal(captures, 0);
+  await send(texts.at(-1).match(/确认 (\d{6})/u)[1]);
+  assert.equal(captures, 1);
+  assert.equal(files[0].image, true);
+  await assert.rejects(send('确认 123456'), /无效/);
+});
+
+test('authorized folder pages and current selection produce metadata only, no screen or archive contents', async t => {
+  const { assistant, send, roots, texts, files, state, temp } = await fixture(t);
+  const root = roots[0];
+  for (let i = 1; i <= 11; i++) await writeFile(join(root.path, '模拟图纸' + i + '.zip'), 'private content');
+  await writeFile(join(root.path, '.hidden.pdf'), 'hidden');
+  let rendered;
+  assistant.preview = async (options, bytes) => {
+    assert.equal(bytes, undefined);
+    assert.deepEqual(Object.keys(options), ['listing']);
+    assert.ok(!JSON.stringify(options).includes(temp));
+    assert.ok(!JSON.stringify(options).includes('private content'));
+    rendered = options.listing;
+    return Buffer.from('png');
+  };
+  await send('列表截图');
+  assert.match(texts.at(-1), /请选择授权/);
+  await assert.rejects(send('文件夹截图 1'), /允许发送/);
+  root.send = true;
+  await send('第一个文件夹截图');
+  assert.equal(rendered.rows.length, 10);
+  assert.ok(!rendered.rows.some(row => row.name.includes('.hidden')));
+  assert.match(rendered.note, /下一页/);
+  await send('文件夹截图 1 2');
+  assert.equal(rendered.rows.length, 1);
+  assert.equal(rendered.rows[0].name, state.selection[0].name);
+  await send('查找 模拟图纸3');
+  await send('把刚才的文件列表截图发给我');
+  assert.equal(rendered.rows[0].name, '模拟图纸3.zip');
+  assert.equal(files.length, 3);
+  assert.ok(files.every(f => f.image));
+  root.send = false;
+  await assert.rejects(send('列表截图'), /未允许/);
+  root.send = true;
+  await writeFile(join(root.path, '模拟图纸3.zip'), 'new contents');
+  await assert.rejects(send('列表截图'), /变动/);
+});
+
+test('image delivery failures do not leak provider internals or look like capture failures', async t => {
+  const { assistant, send, roots } = await fixture(t);
+  roots[0].send = true;
+  await writeFile(join(roots[0].path, '测试.pdf'), 'sample');
+  assistant.preview = async () => Buffer.from('png');
+  assistant.api.file = async () => { throw Error('private cdn URL'); };
+  await assert.rejects(send('目录截图 1'), /截图已生成，但微信未确认/);
+});

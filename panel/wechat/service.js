@@ -6,7 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { workspace } from '../jobs.js';
 import { Assistant } from './actions.js';
 import { link, Notice } from './ilink.js';
-import { authorize, chooseDirectory, render } from './files.js';
+import { authorize, chooseDirectory, render, screenPermission } from './files.js';
 
 const storage = join(homedir(), '.xiaox-wechat', createHash('sha256').update(workspace).digest('hex').slice(0, 20));
 const initial = () => ({
@@ -23,6 +23,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
   guard = () => {}, active = () => {}, backend } = {}) {
   let state = initial();
   let status = 'offline';
+  let screenAccess = null;
   let qr = '';
   let controller;
   let pin;
@@ -196,7 +197,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
 
   const ready = chain;
   function snapshot() {
-    return { status, qr, bound: !!state.account, roots: state.roots, preferences: state.preferences, events: state.events,
+    return { status, qr, screenAccess, bound: !!state.account, roots: state.roots, preferences: state.preferences, events: state.events,
       inbox: state.account ? join(dir, state.account.bucket, '微信收件箱') : '' };
   }
   async function change(args) {
@@ -232,6 +233,11 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       return;
     }
     if (!state.account) throw new Notice('请先扫码绑定微信。');
+    if (args.op === 'request-screen' || args.op === 'check-screen') {
+      if (!state.preferences.screen) throw new Notice('请先开启电脑截屏。');
+      screenAccess = await screenPermission(args.op === 'request-screen');
+      return;
+    }
     switch (args.op) {
       case 'pause': case 'resume':
         if (args.op === 'resume' && state.paused) state.acceptAfter = Date.now();
@@ -264,6 +270,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       case 'option':
         if (!Object.hasOwn(state.preferences, args.key)) throw new Notice('未知设置。');
         state.preferences[args.key] = args.enabled === true;
+        if (args.key === 'screen') screenAccess = null;
         log('已调整微信助手设置');
         break;
       default: throw new Notice('未知的微信操作。');
@@ -274,7 +281,12 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
   }
   return {
     async command(args) {
-      if (args.op === 'status') { await ready; return snapshot(); }
+      if (args.op === 'status') {
+        await ready;
+        if (process.platform === 'darwin' && state.account && state.preferences.screen && !screenAccess)
+          screenAccess = await screenPermission();
+        return snapshot();
+      }
       if (['pause', 'unbind', 'remove'].includes(args.op) ||
         (['option','permission'].includes(args.op) && !args.enabled)) controller?.abort();
       return serialize(async () => {

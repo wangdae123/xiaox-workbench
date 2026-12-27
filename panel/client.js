@@ -1073,7 +1073,17 @@ window.__ModuleLoader__.load({
             h('h2', null, '功能与隐私'),
             h('div', { className: 'fc-targets' }, toggle(preferences, 'chat', 'DSH 自然语言'),
               toggle(preferences, 'inboxModel', '收件箱图纸识别'), toggle(preferences, 'screen', '电脑截屏')),
-            h('p', { className: 'fc-subtle' }, '自然语言会向 DeepSeek 发送消息和简短上下文。图纸识别会发送图块，可能覆盖整页。电脑截屏需在微信发送“电脑截屏”并二次确认，可能包含其他窗口。')),
+            h('p', { className: 'fc-subtle' }, '自然语言会向 DeepSeek 发送消息和简短上下文。图纸识别会发送图块，可能覆盖整页。发送“列表截图”查看查找结果，或发送“文件夹截图 1”查看第一个目录，无需录屏权限。'),
+            preferences.screen ? h('div', { className: 'fc-wx-row' },
+              h('p', { className: 'fc-subtle' }, '微信发送“电脑截图”后，按提示确认。截图可能包含其他窗口。'),
+              data.screenAccess === 'allowed' ? h('strong', null, 'macOS 已允许截屏') : data.screenAccess ?
+                h(React.Fragment, null,
+                  h('p', { className: 'fc-warn', role: 'status' }, data.screenAccess === 'denied'
+                    ? 'macOS 尚未允许截屏。请在系统设置 → 隐私与安全性 → 屏幕与系统录音中允许 DeepSeek Harness，随后完全退出并重开。'
+                    : '未能检测系统截屏权限，请检查本机 Python 环境。'),
+                  h('div', { className: 'fc-actions' },
+                    button('申请截屏权限', () => act('request-screen'), { primary: true, disabled: busy }),
+                    button('重新检测', () => act('check-screen'), { disabled: busy }))) : null) : null),
           h('section', { className: 'fc-card fc-body' }, h('h2', null, '最近活动'),
             data.events.slice(0, 10).map((item, i) => h('p', { key: i, className: 'fc-subtle' },
               dateTime.format(new Date(item.time)) + '　' + item.text)))) : null);

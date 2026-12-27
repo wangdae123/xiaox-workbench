@@ -3,7 +3,7 @@ import { randomInt, randomUUID } from 'node:crypto';
 import * as jobs from '../jobs.js';
 import { createDrawingVision, createLookupVision } from '../drawing-vision.js';
 import { command, help, interpret } from './intent.js';
-import { addFile, readChosen, readSafe, render, search, stageChosen, supported } from './files.js';
+import { addFile, locate, readChosen, readSafe, render, search, stageChosen, supported } from './files.js';
 import { Notice } from './ilink.js';
 
 const titles = { drawings: '图纸整理', lookup: '图纸查找', equipment: '设备清单' };
@@ -60,7 +60,13 @@ export class Assistant {
 
   async send(context, name, bytes, image = false) {
     this.signal.throwIfAborted();
-    await this.api.file(this.state.account, context, name, bytes, image);
+    try {
+      await this.api.file(this.state.account, context, name, bytes, image);
+    } catch (error) {
+      this.signal.throwIfAborted();
+      if (!image || error instanceof Notice) throw error;
+      throw new Notice('截图已生成，但微信未确认收到图片。请稍后重试，或检查电脑端的微信连接。');
+    }
     this.log('已发送 · ' + name);
   }
 
@@ -86,7 +92,7 @@ export class Assistant {
       if (!text) return this.text(context, '已保存至微信收件箱。\n' + this.list() + '\n回复“整理图纸 1”或“设备清单 1”。');
     }
     requireThat(text && text.length <= 3000, '请发送文字或可处理的文件。');
-    const local = command(text);
+    const local = this.pending && /^\d{6}$/u.test(text) ? { action: 'confirm', pin: text } : command(text);
     let intent = local;
     if (!intent) {
       requireThat(this.state.preferences.chat, '请回复“菜单”使用本地指令，或在电脑上开启 DSH 自然语言。');
@@ -100,6 +106,8 @@ export class Assistant {
     const reply = msg => this.text(context, msg);
     switch (intent.action) {
       case 'help': return reply(help);
+      case 'chooseScreenshot': return reply('要截哪一项？请回复“电脑截图”“列表截图”或“文件夹截图 1”。要看第 1 份 PDF 或图片，请回复“截图 1”。');
+      case 'listing': return this.listing(intent, context, text);
       case 'cancel': return reply('已取消待确认操作。');
       case 'answer': return reply('DSH · ' + String(intent.text || help));
       case 'roots': return reply(this.state.roots.map((r, i) => (i + 1) + '. ' + basename(r.path)
@@ -121,14 +129,52 @@ export class Assistant {
       + '/' + item.name.slice(-106) + ' · ' + new Date(item.time).toLocaleDateString('zh-CN')).join('\n');
   }
 
+  async listing(intent, context, text) {
+    const { roots, selection } = this.state;
+    let entries = selection;
+    let title = '当前文件列表';
+    let note = '最近一次查找或接收的文件';
+    if (intent.root !== undefined || intent.folder || !entries.length) {
+      const named = roots.filter(r => text.normalize('NFC').includes(basename(r.path).normalize('NFC')));
+      const root = intent.root !== undefined ? at(roots, intent.root)
+        : named.length === 1 ? named[0] : roots.length === 1 ? roots[0] : null;
+      if (!root) return this.text(context, roots.length
+        ? '请选择授权文件夹，例如“文件夹截图 1”。\n' + roots.map((r, i) => (i + 1) + '. ' + basename(r.path)).join('\n')
+        : '请先在电脑上添加文件夹，或回复“查找 关键词”查找收件箱文件。');
+      requireThat(root.send, '请在电脑上为这个目录开启“允许发送”。');
+      const { matches, truncated } = await search([root], '', this.signal);
+      requireThat(matches.length, '该目录下没有可列出的支持格式文件。');
+      const page = intent.page ?? 1;
+      const total = Math.ceil(matches.length / 10);
+      requireThat(page >= 1 && page <= total, '页码无效，共 ' + total + ' 页。');
+      entries = matches.slice((page - 1) * 10, page * 10);
+      title = basename(root.path);
+      note = '含子目录 · 按修改时间排序 · ' + (truncated ? '已扫描部分目录 · ' : '') + '第 ' + page + ' / ' + total + ' 页';
+      if (page < total) note += '   下一页：文件夹截图 ' + (roots.indexOf(root) + 1) + ' ' + (page + 1);
+    }
+    const rows = [];
+    for (const entry of entries) {
+      const root = this.root(entry.root);
+      requireThat(root.send, '列表含未允许发送的目录，请改用“文件夹截图 编号”选择已授权的目录。');
+      const current = await locate(root, entry.name).catch(() => null);
+      requireThat(current && current.version === entry.version, '文件列表有变动，请重新查找或回复“文件夹截图 编号”。');
+      rows.push({ name: basename(entry.name), folder: basename(root.path) + '/' + entry.name.slice(0, -basename(entry.name).length),
+        size: entry.size, time: entry.time });
+    }
+    const image = await this.preview({ listing: { title, note, rows } }, undefined, this.signal);
+    await this.send(context, '文件列表.png', image, true);
+    this.state.selection = entries;
+  }
+
   ask(intent, reply) {
     const operation = intent.action === 'copy';
     const entry = operation && at(this.state.selection, intent.index);
     const dest = operation && at(this.state.roots, intent.to);
     requireThat(operation ? dest.write && this.root(entry.root).send : this.state.preferences.screen,
-      '请先在电脑上开启所需权限。');
+      operation ? '请先在电脑上开启所需权限。' : '请在小 X → 微信助手 → 功能与隐私中开启“电脑截屏”权限。');
     const pin = String(randomInt(100000, 1000000));
     this.pending = { entry, dest, pin, until: Date.now() + 60000 };
+    if (!operation) this.log('电脑截屏 · 等待微信确认');
     return reply((operation ? '将 ' + entry.name + ' 复制到 ' + basename(dest.path) + '，保留原件。'
       : '将截取电脑当前屏幕，可能包含私人信息。') + '60 秒内回复“确认 ' + pin + '”，或回复“取消”。');
   }

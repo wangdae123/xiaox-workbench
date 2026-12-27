@@ -4,6 +4,8 @@ export const help = [
   '小 X · 微信助手',
   '查找 教学楼　按名称找文件',
   '发送 1　发送搜索结果第 1 个文件',
+  '列表截图　把刚查到的文件列表发成图片',
+  '文件夹截图 1　查看授权目录 1，可加页码',
   '截图 1 2 右下　第 1 个文件第 2 页右下角',
   '整理图纸 1,2　或 极速整理 1',
   '设备清单 1　预览后按提示确认分类',
@@ -24,7 +26,8 @@ export function command(text) {
   if (/^(?:菜单|帮助|你好|小[Xx]|help)$/iu.test(text)) return { action: 'help' };
   if (text === '目录') return { action: 'roots' };
   if (text === '任务') return { action: 'tasks' };
-  if (text === '电脑截屏') return { action: 'screen' };
+  const shot = screenshotCommand(text);
+  if (shot) return shot;
   if (text === '取消') return { action: 'cancel' };
   let m;
   if ((m = text.match(/^确认\s*(\d{6})$/u))) return { action: 'confirm', pin: m[1] };
@@ -38,6 +41,28 @@ export function command(text) {
   if ((m = text.match(/^查图\s*(\d+)\s+(.+)$/u))) return { action: 'lookup', index: +m[1], terms: m[2] };
   if ((m = text.match(/^导出\s*(\d+)(?:\s+(\d+[\d,，、\s]*))?$/u)))
     return { action: 'export', index: +m[1], choices: m[2] ? numbers(m[2]) : [] };
+  return null;
+}
+
+// Screen requests can only start a confirmation. Never let a model select
+// this action, or infer it from an ambiguous request about a file.
+function screenshotCommand(text) {
+  const words = text.replace(/[\s，。！？、,.!?]/gu, '');
+  const folder = text.match(/^(?:文件夹|目录)截图\s*(\d+)(?:\s+第?(\d+)页?)?$/u);
+  if (folder) return { action: 'listing', root: +folder[1], page: +(folder[2] ?? 1) };
+  if (!/(?:截图|截屏|截.{0,6}图|屏幕快照)/u.test(words)) return null;
+  if (/(?:不要|不用|别截|取消|为什么|如何|怎么|打不开|权限)/u.test(words)) return null;
+  if (/(?:列表|文件夹|目录|查找结果|搜索结果|刚才.{0,4}文件|这些文件)/u.test(words)) {
+    const numbered = words.replace(/第([一二三四五六七八九十])(?=个?(?:文件夹|目录))/u,
+      (_, digit) => '第' + '零一二三四五六七八九十'.indexOf(digit));
+    const index = numbered.match(/第?(\d+)(?:号|个)?(?:文件夹|目录)|(?:文件夹|目录)(\d+)/u);
+    return { action: 'listing', root: index ? Number(index[1] || index[2]) : undefined,
+      folder: /文件夹|目录/u.test(words) && !/列表|刚才|结果/u.test(words) };
+  }
+  if (/文件|图纸|清单|照片|图片|第.{1,5}页|pdf/iu.test(words)) return null;
+  if (/电脑|桌面|屏幕|显示器|全屏|当前画面|截屏/u.test(words)) return { action: 'screen' };
+  if (!/\d/u.test(words))
+    return { action: 'chooseScreenshot' };
   return null;
 }
 
