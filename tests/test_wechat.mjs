@@ -1,0 +1,271 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { mkdir, mkdtemp, link as hardlink, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { setTimeout as delay } from 'node:timers/promises';
+import { Assistant } from '../panel/wechat/actions.js';
+import { interpret } from '../panel/wechat/intent.js';
+import { link, limit, bounded } from '../panel/wechat/ilink.js';
+import { authorize, locate, readChosen, search, supported } from '../panel/wechat/files.js';
+import { accepts, service } from '../panel/wechat/service.js';
+
+const account = { owner: 'me', bot: 'bot', token: 'private-token' };
+const message = text => ({ message_type: 1, message_id: '01', from_user_id: 'me', to_user_id: 'bot',
+  context_token: 'ctx', item_list: [{ type: 1, text_item: { text } }] });
+const signal = new AbortController().signal;
+async function fixture(t) {
+  const temp = await realpath(await mkdtemp(join(tmpdir(), 'xiaox-wechat-test-')));
+  t.after(() => rm(temp, { recursive: true, force: true }));
+  const folders = ['甲', '乙', '收件箱'].map(s => join(temp, s));
+  await Promise.all(folders.map(folder => mkdir(folder)));
+  const dir = join(temp, 'storage');
+  const roots = await Promise.all(folders.map(root => authorize(root, [], dir)));
+  const inbox = { ...roots.pop(), id: 'inbox', send: true, write: true };
+  const state = { roots, account, selection: [], tasks: [], preferences: { chat: true }, sequence: 0 };
+  const texts = [], files = [];
+  const api = { text: async (_, context, text) => texts.push(text),
+    file: async (_, context, name, bytes, image) => files.push({ name, bytes, image }),
+    download: async () => Buffer.from('received') };
+  const assistant = new Assistant({ ctx: {}, state, inbox, signal, api, log() {}, async save() {} });
+  const send = text => assistant.handle(message(text));
+  return { assistant, send, state, dir, temp, roots, inbox, texts, files };
+}
+
+test('accepts only private inbound messages from the QR owner', () => {
+  assert.ok(accepts(account, message('菜单')));
+  for (const change of [{ message_type: 2 }, { from_user_id: 'someone' }, { group_id: 'group' },
+    { context_token: '' }, { to_user_id: 'other-bot' }])
+    assert.equal(accepts(account, { ...message('菜单'), ...change }), false);
+});
+
+test('iLink wire format, 64-bit ids, encrypted uploads and safe download URLs', async () => {
+  const messages = [];
+  let encrypted;
+  const api = link(signal, async (url, options) => {
+    assert.equal(options.redirect, 'error');
+    if (url instanceof URL) {
+      assert.equal(options.headers?.Authorization, undefined);
+      if (url.pathname.endsWith('upload')) {
+        encrypted = options.body;
+        return new Response(null, { headers: { 'x-encrypted-param': 'ticket' } });
+      }
+      return new Response(encrypted);
+    }
+    assert.equal(options.headers.Authorization, 'Bearer private-token');
+    const data = JSON.parse(options.body);
+    if (url.endsWith('getupdates')) return new Response('{"msgs":[{"message_id":9223372036854775807}]}');
+    if (url.endsWith('getuploadurl')) {
+      assert.equal(data.to_user_id, 'me');
+      assert.equal(data.filesize, 16);
+      return Response.json({ upload_param: 'upload' });
+    }
+    messages.push(data.msg);
+    return Response.json({ ret: 0 });
+  });
+  assert.equal((await api.updates(account, '')).msgs[0].message_id, '9223372036854775807');
+  for (const image of [false, true]) {
+    const bytes = Buffer.from('test file');
+    await api.file(account, 'ctx', 'sample.pdf', bytes, image);
+    assert.notDeepEqual(encrypted, bytes);
+    const msg = messages.at(-1);
+    assert.equal(msg.context_token, 'ctx');
+    assert.equal(msg.to_user_id, 'me');
+    assert.equal(msg.item_list[0].type, image ? 2 : 4);
+    assert.deepEqual(await api.download(msg.item_list[0]), bytes);
+  }
+  await assert.rejects(api.download({ type: 2, image_item: { media: { full_url: 'https://localhost/path' } } }), /地址/);
+  await assert.rejects(api.updates({ ...account, baseurl: 'https://weixin.qq.com.evil.invalid' }, ''), /地址/);
+  await assert.rejects(bounded([Buffer.alloc(8), Buffer.alloc(4)], 10), /限制/);
+  await assert.rejects(api.file(account, 'ctx', 'big.pdf', { length: limit + 1 }), /限制/);
+});
+
+test('multiple roots prevent traversal, aliasing, replacement, hidden paths and overwrites', async t => {
+  const { temp, roots, dir, files, send, texts } = await fixture(t);
+  const [first, second] = roots;
+  const path = join(first.path, '原件.pdf');
+  await writeFile(path, 'pdf');
+  await writeFile(join(first.path, '.hidden.pdf'), 'private');
+  const outside = join(temp, '其他.pdf');
+  await writeFile(outside, 'private');
+  await hardlink(outside, join(first.path, '别名.pdf'));
+  if (process.platform !== 'win32') await symlink(outside, join(first.path, '链接.pdf'));
+  assert.equal((await search(roots, 'pdf', signal)).matches.length, 1);
+  await assert.rejects(authorize(temp, roots, dir));
+  for (const name of ['../其他.pdf', '别名.pdf', '链接.pdf', '.hidden.pdf', '子目录/../原件.pdf'])
+    await assert.rejects(locate(first, name));
+  const entry = await locate(first, '原件.pdf');
+  await send('查找 原件');
+  await assert.rejects(send('发送 1'), /权限/);
+  first.send = true;
+  await send('发送 1');
+  assert.equal(files.at(-1).bytes.toString(), 'pdf');
+  second.write = true;
+  await send('复制 1 到 2');
+  const pin = texts.at(-1).match(/确认 (\d{6})/u)[1];
+  await send('确认 ' + pin);
+  assert.equal(await readFile(join(second.path, '原件.pdf'), 'utf8'), 'pdf');
+  await assert.rejects(send('确认 ' + pin), /确认码/);
+  await send('复制 1 到 2');
+  await assert.rejects(send('确认 ' + texts.at(-1).match(/确认 (\d{6})/u)[1]), /未覆盖/);
+  await writeFile(path, 'different');
+  await assert.rejects(readChosen(first, entry));
+  await assert.rejects(send('发送 1'));
+  roots.shift();
+  await assert.rejects(send('截图 1'), /撤销/);
+});
+
+test('untrusted attachment names and inbox authorization', async t => {
+  const { assistant, send, state, files } = await fixture(t);
+  for (const name of ['../file.pdf','..\\file.pdf','C:foo.pdf','.hidden.txt','NUL.txt','x.cmd','a.pdf:secret.txt'])
+    assert.ok(!supported(name));
+  const upload = file_name => assistant.handle({ ...message(''), item_list: [{ type: 4, file_item: { file_name } }] });
+  await assert.rejects(upload('../file.pdf'));
+  await upload('a.pdf');
+  assert.equal(state.selection[0].root, 'inbox');
+  await send('发送 1');
+  assert.equal(files[0].bytes.toString(), 'received');
+  await assert.rejects(send('极速整理 1'), /识别授权/);
+});
+
+test('screen requires explicit local option, one-time confirmation and can be cancelled', async t => {
+  const { assistant, send, state, texts, files } = await fixture(t);
+  assistant.preview = async options => { assert.ok(options.screen); return Buffer.from('local'); };
+  await assert.rejects(send('电脑截屏'), /权限/);
+  state.preferences.screen = true;
+  await send('电脑截屏');
+  const pin = texts.at(-1).match(/确认 (\d{6})/u)[1];
+  await send('取消');
+  await assert.rejects(send('确认 ' + pin));
+  assert.equal(files.length, 0);
+  await send('电脑截屏');
+  await send('确认 ' + texts.at(-1).match(/确认 (\d{6})/u)[1]);
+  assert.equal(files.length, 1);
+});
+
+test('DSH interprets natural language without granting any agent tools or screen access', async () => {
+  let result = { action: 'find', query: '教学楼' };
+  const ctx = { get: name => {
+    assert.equal(name, 'llm');
+    return { listModels: async () => [{ id: 'deepseek-flash' }],
+      async *stream(options) {
+        assert.equal(options.tools, undefined);
+        assert.equal(options.provider, 'deepseek-account');
+        yield { type: 'text-delta', text: JSON.stringify(result) };
+        yield { type: 'finish', reason: 'stop' };
+      } };
+  } };
+  assert.deepEqual(await interpret(ctx, '找教学楼', {}, signal), result);
+  for (const action of ['screen','copy','confirm','export','terminal','permission']) {
+    result = { action };
+    await assert.rejects(interpret(ctx, 'test', {}, signal));
+  }
+});
+
+test('preview requires all classifications and job numbers are local to this binding', async t => {
+  const { assistant, state, send, roots, texts } = await fixture(t);
+  roots[0].send = true;
+  let exported;
+  const job = { kind: 'equipment', project: '样例', status: 'preview', unknown: [{ id: 5, name: '设备' }, { id: 8, name: '设备2' }],
+    options: ['甲', '乙'], rows: [] };
+  assistant.backend = { getJob: async () => job, exportJob: async args => { exported = args; } };
+  await assistant.track({ ...job, id: 'test' }, [roots[0]], 'ctx');
+  await assistant.tick();
+  assert.match(texts.at(-1), /待分类 2 项/);
+  await assert.rejects(send('导出 1 2'));
+  await assert.rejects(send('导出 1 1,3'));
+  await assert.rejects(send('结果 2'));
+  assert.equal(exported, undefined);
+  await send('导出 1 2,1');
+  assert.deepEqual(exported, { id: 'test', systems: { 5: '乙', 8: '甲' } });
+  roots[0].send = false;
+  await assert.rejects(send('结果 1'), /关闭/);
+});
+
+test('binding, QR privacy, duplicate suppression, pause, persistence and unbind', async t => {
+  const { dir, roots } = await fixture(t);
+  const replies = [];
+  let consumed = false;
+  const transport = signal => ({
+    qr: async () => ({ qrcode: 'private-code', qrcode_img_content: 'qr-url' }),
+    poll: async () => ({ status: 'confirmed', ilink_user_id: 'me', ilink_bot_id: 'bot', bot_token: 'private-token' }),
+    updates: async () => {
+      if (consumed) return delay(10000, {}, { signal });
+      consumed = true;
+      return { msgs: [{ ...message('菜单'), message_id: 'old', create_time_ms: 1000 }, message('菜单'), message('菜单'), { ...message('菜单'), message_id: '02', from_user_id: 'other' }],
+        get_updates_buf: 'cursor' };
+    },
+    text: async (_, context, text) => replies.push(text),
+  });
+  const create = () => service({}, { dir, transport, picker: async () => roots[0].path, preview: async () => Buffer.from('png') });
+  const first = create();
+  t.after(() => first.close());
+  assert.equal((await first.command({ op: 'status' })).status, 'offline');
+  const qr = await first.command({ op: 'connect' });
+  assert.match(qr.qr, /^data:image/);
+  assert.ok(!JSON.stringify(qr).includes('private-code'));
+  for (let i = 0; i < 60 && !replies.length; i++) await delay(50);
+  const value = await first.command({ op: 'add', path: '/' });
+  assert.equal(value.roots[0].path, roots[0].path);
+  assert.equal(value.status, 'online');
+  assert.ok(!JSON.stringify(value).includes('private-token'));
+  assert.equal(replies.length, 1);
+  assert.equal((await first.command({ op: 'pause' })).status, 'paused');
+  first.close();
+  const file = join(dir, 'state.json');
+  if (process.platform !== 'win32') assert.equal((await stat(file)).mode & 0o777, 0o600);
+  assert.equal(JSON.parse(await readFile(file, 'utf8')).cursor, 'cursor');
+  const second = create();
+  t.after(() => second.close());
+  assert.equal((await second.command({ op: 'status' })).status, 'paused');
+  assert.equal((await second.command({ op: 'resume' })).status, 'online');
+  assert.equal((await second.command({ op: 'unbind' })).bound, false);
+  assert.ok(!(await readFile(file, 'utf8')).includes('private-token'));
+});
+
+test('long jobs post one halfway update and suppress repeat delivery after completion', async t => {
+  const { assistant, state, roots, texts, send } = await fixture(t);
+  roots[0].send = true;
+  roots[0].model = true;
+  const job = { id: 'draw1', project: '样例', kind: 'drawings', status: 'running', progress: { completed: 5, total: 10 } };
+  assistant.backend = {
+    getJob: async () => job,
+    createLookup: async args => {
+      assert.equal(args.sourceId, 'draw1');
+      assert.equal(args.terms, '发电机房');
+      return { ...job, id: 'lookup1', kind: 'lookup', status: 'running' };
+    },
+  };
+  await assistant.track(job, [roots[0]], 'ctx');
+  await assistant.tick();
+  await assistant.tick();
+  assert.equal(texts.length, 2);
+  job.status = 'completed';
+  job.progress = null;
+  await assistant.tick();
+  await assistant.tick();
+  assert.equal(texts.length, 3);
+  if (process.platform === 'darwin') {
+    await send('查图 1 发电机房');
+    assert.equal(state.tasks[1].id, 'lookup1');
+    assert.deepEqual(state.tasks[1].roots, state.tasks[0].roots);
+  }
+});
+
+test('an upload failure retains results and allows an explicit resend', async t => {
+  const { assistant, roots, texts, files, send } = await fixture(t);
+  const path = join(roots[0].path, 'result.zip');
+  await writeFile(path, 'test');
+  roots[0].send = true;
+  const job = { id: 'batch', project: '样例', kind: 'drawings', status: 'completed', artifacts: ['result.zip'] };
+  assistant.backend = { getJob: async () => job, artifactPath: async () => path };
+  const upload = assistant.api.file;
+  assistant.api.file = async () => { throw Error('private upload URL'); };
+  await assistant.track(job, [roots[0]], 'ctx');
+  await assistant.tick();
+  assert.match(texts.at(-1), /结果 1/);
+  assert.ok(!texts.at(-1).includes('private'));
+  assistant.api.file = upload;
+  await send('结果 1');
+  assert.equal(files[0].name, 'result.zip');
+});

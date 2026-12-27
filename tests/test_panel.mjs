@@ -710,3 +710,18 @@ test('parallel page requests share authorization and report transient throttling
   assert.equal(attempts, 5);
   assert.equal(replies.filter(reply => reply.throttled).length, 1);
 });
+
+test('微信助手 is reachable without enabling the Mac lookup feature', async () => {
+  const { renderWorkbench } = await loadClientAndInvoke({ scriptUrl: 'file:///tmp/work/panel/client.js', remote: {} });
+  function *walk(node) {
+    if (!node || typeof node !== 'object') return;
+    yield node;
+    for (const child of Array.isArray(node) ? node : node.children ?? []) yield* walk(child);
+  }
+  const invoke = async () => ({ status: 'offline' });
+  const render = () => [...walk(renderWorkbench(invoke))];
+  render().find(n => n.type === 'button' && n.children.includes('微信助手')).props.onClick();
+  const page = render().find(n => n.type?.name === 'Wechat');
+  assert.equal(page.props.invoke, invoke);
+  assert.ok(render().some(n => n.type === 'h1' && n.children.includes('微信助手')));
+});

@@ -97,7 +97,7 @@ window.__ModuleLoader__.load({
         description: '在平面图上框出设备和房间，打包下载 PDF 副本。', output: '标框 PDF 图纸压缩包（.zip）',
       },
     };
-    const navigation = { home: '首页', drawings: '图纸整理', equipment: '设备清单', lookup: '图纸查找', history: '批次记录', files: '文件管理' };
+    const navigation = { home: '首页', drawings: '图纸整理', equipment: '设备清单', lookup: '图纸查找', history: '批次记录', files: '文件管理', wechat: '微信助手' };
     const statuses = {
       copying: '正在导入', running: '正在处理', exporting: '正在导出', preview: '等待确认',
       paused: '已暂停', completed: '已完成', partial: '部分完成', review: '待复核', failed: '处理失败',
@@ -122,6 +122,7 @@ window.__ModuleLoader__.load({
       hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23',
     });
     const shapes = {
+      wechat: 'M21 11a9 8 0 0 1-9 8 10 10 0 0 1-4-.8L3 20l1.5-4.6A8 8 0 0 1 3 11a9 8 0 0 1 18 0ZM8 11h.1M12 11h.1M16 11h.1',
       brand: 'M6 2.75h8l4 4v12.5a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V4.75a2 2 0 0 1 2-2Z M13.5 3v4.5H18 M7.5 14l2.5 2.5 5-5',
       home: 'M3.5 10 12 3l8.5 7v9a1.5 1.5 0 0 1-1.5 1.5h-4.5v-7h-5v7H5A1.5 1.5 0 0 1 3.5 19Z',
       drawings: 'M5 4h14a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V5a1 1 0 0 1 1-1Zm3 4h5v8m0-4h3m-8 0v4m7 0h1',
@@ -263,6 +264,15 @@ window.__ModuleLoader__.load({
       .fc-start-head p { margin-top:4px; }
       .fc-start-arrow { display:flex; flex:none; color:var(--fc-accent); }
 
+      .fc-wechat { display:grid; gap:16px; overflow-wrap:anywhere; }
+      .fc-wechat .fc-section-head { margin:0; }
+      .fc-wx-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; padding-top:14px; border-top:1px solid var(--fc-border); }
+      .fc-wx-row .fc-targets { margin-top:10px; }
+      .fc-wx-state { color:var(--fc-muted); font-size:13px; margin-top:5px; }
+      .fc-wx-state::before { content:''; display:inline-block; width:8px; height:8px; border-radius:50%; background:currentColor; margin-right:6px; }
+      .fc-wx-state[data-on=true]::before { background:#139767; }
+      .fc-wx-qr { display:grid; justify-items:center; gap:10px; padding:16px; background:var(--fc-bg); border-radius:12px; }
+      .fc-wx-qr img { width:min(240px,100%); image-rendering:pixelated; }
       .fc-card { border:1px solid var(--fc-border); background:var(--fc-card); border-radius:15px; min-width:0; overflow:hidden; }
       .fc-btn {
         display:inline-flex; align-items:center; justify-content:center; gap:7px; min-height:35px;
@@ -974,6 +984,101 @@ window.__ModuleLoader__.load({
               button('移到废纸篓', deleteFiles, { danger: true }))) : null));
     }
 
+    const wechatStatus = {
+      offline: '未连接', loading: '正在获取二维码…', waiting: '等待本人微信扫码', scanned: '已扫码，请在手机上确认',
+      pin: '请填写微信显示的数字', online: '已连接', paused: '已暂停', retry: '网络异常，正在重连',
+      expired: '二维码或登录已失效，请重新扫码', mismatch: '微信账号不匹配，请使用原账号',
+      error: '连接异常，请重试或检查本机配置',
+    };
+
+    function Wechat({ invoke, isOpen }) {
+      const [data, setData] = useState(null);
+      const [busy, setBusy] = useState(false);
+      const [error, setError] = useState('');
+      const [pin, setPin] = useState('');
+      const [confirm, setConfirm] = useState(false);
+      const serial = useRef(0);
+      useEffect(() => {
+        if (!isOpen || busy) return;
+        const id = ++serial.current;
+        let timer;
+        async function refresh() {
+          try {
+            const value = await invoke({ action: 'wechat', op: 'status' });
+            if (serial.current !== id) return;
+            setData(value);
+            timer = setTimeout(refresh, value.qr ? 1200 : 4500);
+          } catch (reason) {
+            if (id === serial.current) setError(reason.message);
+          }
+        }
+        refresh();
+        return () => { clearTimeout(timer); serial.current++; };
+      }, [invoke, isOpen, busy]);
+
+      async function act(op, args = {}) {
+        serial.current++;
+        setBusy(true); setError(''); setConfirm(false);
+        try { setData(await invoke({ action: 'wechat', op, ...args })); }
+        catch (reason) { setError(reason.message); }
+        finally { setBusy(false); setPin(''); }
+      }
+      function toggle(target, key, label, id) {
+        return h('label', null, h('input', { type: 'checkbox', checked: target[key], disabled: busy,
+          onChange: event => act(id ? 'permission' : 'option', { key, id, enabled: event.target.checked }) }), label);
+      }
+      if (!data) return h('div', { role: 'status', className: 'fc-card fc-empty' }, error || '正在读取连接状态…',
+        error ? button('重试', () => act('status'), { disabled: busy }) : null);
+      const { status, qr, bound, preferences, roots } = data;
+      const reconnect = ['expired', 'error', 'mismatch'].includes(status);
+      return h('div', { className: 'fc-wechat' },
+        error ? h('p', { role: 'alert', className: 'fc-error' }, error) : null,
+        h('section', { className: 'fc-card fc-body' },
+          h('div', { className: 'fc-section-head' },
+            h('div', null, h('h2', null, '微信 ClawBot'),
+              h('p', { role: 'status', className: 'fc-wx-state', 'data-on': status === 'online' }, wechatStatus[status])),
+            h('div', { className: 'fc-actions' },
+              (!bound || reconnect) && !qr ? button(reconnect ? '重新扫码' : '连接微信', () => act('connect'), { primary: true, disabled: busy }) : null,
+              bound && !qr && !reconnect ? button(status === 'paused' ? '恢复服务' : '暂停服务',
+                () => act(status === 'paused' ? 'resume' : 'pause'), { disabled: busy, primary: status === 'paused' }) : null,
+              bound ? button('解除绑定', () => setConfirm(true), { disabled: busy })
+                : qr ? button('取消连接', () => act('unbind'), { disabled: busy }) : null)),
+          confirm ? h('div', { className: 'fc-wx-row' },
+            h('p', null, '清除本机登录、授权和微信任务关联。已下载的文件和小 X 批次会保留。'),
+            h('div', { className: 'fc-actions' }, button('取消', () => setConfirm(false)),
+              button('确认解绑', () => act('unbind'), { danger: true, disabled: busy }))) : null,
+          qr ? h('div', { className: 'fc-wx-qr' },
+            h('img', { src: qr, alt: '本人微信 ClawBot 绑定二维码' }),
+            status === 'pin' ? h('div', { className: 'fc-actions' },
+              h('input', { type: 'password', inputMode: 'numeric', maxLength: 10, value: pin, 'aria-label': '手机验证码',
+                onChange: e => setPin(e.target.value.replace(/\D/gu, '')) }),
+              button('验证', () => act('pin', { pin }), { primary: true, disabled: busy || pin.length < 4 })) : null,
+            h('p', { className: 'fc-subtle' }, '请用本人微信扫描，勿分享二维码。')) : null,
+          h('p', { className: 'fc-subtle' }, bound
+            ? '在微信 ClawBot 回复“菜单”查看指令。电脑需保持唤醒且 DSH 正在运行。暂停后已提交的本机批次继续运行。'
+            : '扫码后仅接受绑定微信的私聊。可在手机上查找文件、接收截图、整理图纸和生成设备清单。')),
+        bound && !qr ? h(React.Fragment, null,
+          h('section', { className: 'fc-card fc-body' },
+            h('div', { className: 'fc-section-head' }, h('h2', null, '授权文件夹 · ' + roots.length),
+              button('＋ 添加文件夹', () => act('add'), { primary: true, disabled: busy })),
+            h('p', { className: 'fc-subtle' }, '添加后允许微信查看匹配的文件名。发送权限包括原件、截图和处理结果。新增文件仅允许确认后复制，不覆盖同名文件。'),
+            roots.map((root, i) => h('div', { key: root.id, className: 'fc-wx-row' },
+              h('div', null, h('strong', null, (i + 1) + ' · ' + root.path),
+                h('div', { className: 'fc-targets' },
+                  toggle(root, 'send', '允许发送', root.id), toggle(root, 'write', '新增文件', root.id),
+                  toggle(root, 'model', 'DeepSeek 图纸识别', root.id))),
+              button('移除', () => act('remove', { id: root.id }), { disabled: busy }))),
+            h('p', { className: 'fc-subtle' }, '微信收件箱 · ' + data.inbox)),
+          h('section', { className: 'fc-card fc-body' },
+            h('h2', null, '功能与隐私'),
+            h('div', { className: 'fc-targets' }, toggle(preferences, 'chat', 'DSH 自然语言'),
+              toggle(preferences, 'inboxModel', '收件箱图纸识别'), toggle(preferences, 'screen', '电脑截屏')),
+            h('p', { className: 'fc-subtle' }, '自然语言会向 DeepSeek 发送消息和简短上下文。图纸识别会发送图块，可能覆盖整页。电脑截屏需在微信发送“电脑截屏”并二次确认，可能包含其他窗口。')),
+          h('section', { className: 'fc-card fc-body' }, h('h2', null, '最近活动'),
+            data.events.slice(0, 10).map((item, i) => h('p', { key: i, className: 'fc-subtle' },
+              dateTime.format(new Date(item.time)) + '　' + item.text)))) : null);
+    }
+
     function WorkbenchUpdate({ invoke, isOpen, disabled }) {
       const [status, setStatus] = useState(null);
       const phase = status?.phase;
@@ -1376,6 +1481,7 @@ window.__ModuleLoader__.load({
               h('div', { className: 'fc-section-head' }, h('p', { className: 'fc-subtle' }, history.length === 40 ? '显示最近 40 批。' : '选择批次查看进度和成品。'),
                 button('刷新', () => refresh().catch(reason => setError(reason.message)), { disabled: busy })),
               h(BatchList, { items: history, selected: job?.id, pick, busy }), results) : null,
+            page === 'wechat' ? h(Wechat, { invoke, isOpen }) : null,
             page === 'files' ? h(FileManagement, { invoke, onChanged: filesChanged, lockNavigation: setDeletingFiles, running }) : null,
             operation ? h(CurrentProject, { job, kind: page, busy, download, showDetails: () => resultRef.current?.focus(), focusRef: currentRef }) : null,
             form,

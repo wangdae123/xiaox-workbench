@@ -1,0 +1,292 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, readFile, rename, writeFile, realpath } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { workspace } from '../jobs.js';
+import { Assistant } from './actions.js';
+import { link, Notice } from './ilink.js';
+import { authorize, chooseDirectory, render } from './files.js';
+
+const storage = join(homedir(), '.xiaox-wechat', createHash('sha256').update(workspace).digest('hex').slice(0, 20));
+const initial = () => ({
+  account: null, paused: false, cursor: '', seen: [], roots: [], selection: [], tasks: [], sequence: 0,
+  preferences: { chat: true, screen: false, inboxModel: false }, events: [],
+});
+
+export function accepts(account, message) {
+  return message?.message_type === 1 && !message.group_id && !!message.context_token
+    && message.from_user_id === account.owner && (!message.to_user_id || message.to_user_id === account.bot);
+}
+
+export function service(ctx, { dir = storage, transport = link, picker = chooseDirectory, preview = render,
+  guard = () => {}, active = () => {}, backend } = {}) {
+  let state = initial();
+  let status = 'offline';
+  let qr = '';
+  let controller;
+  let pin;
+  let closed = false;
+  let chain = Promise.resolve();
+  let failed = false;
+  const path = join(dir, 'state.json');
+  const log = text => {
+    state.events.unshift({ time: Date.now(), text });
+    state.events.length = Math.min(40, state.events.length);
+  };
+  function serialize(fn) {
+    const result = chain.then(fn);
+    chain = result.catch(() => {});
+    return result;
+  }
+  function stop(next) {
+    controller?.abort();
+    controller = undefined;
+    qr = '';
+    pin = undefined;
+    status = next;
+  }
+  async function save() {
+    try {
+      await mkdir(dir, { mode: 0o700, recursive: true });
+      if (await realpath(dir) !== dir) throw Error('Unsafe directory');
+      const temp = path + '.' + randomUUID() + '.tmp';
+      await writeFile(temp, JSON.stringify(state), { flag: 'wx', mode: 0o600 });
+      await rename(temp, path);
+    } catch {
+      failed = true;
+      stop('error');
+      throw new Notice('无法保存微信设置，已停止服务。请检查本机存储权限。');
+    }
+  }
+  function start() {
+    if (closed || failed || !state.account || state.paused) return;
+    stop('online');
+    controller = new AbortController();
+    const { signal } = controller;
+    const api = transport(signal);
+    const inbox = { id: 'inbox', write: true, send: true, model: state.preferences.inboxModel,
+      path: join(dir, state.account.bucket, '微信收件箱') };
+    const assistant = new Assistant({ ctx, state, inbox, signal, api, save, log, backend, preview });
+    async function run(fn) {
+      await serialize(async () => {
+        signal.throwIfAborted();
+        guard();
+        active(1);
+        try { await fn(); } finally { active(-1); }
+      });
+    }
+    async function receive(response) {
+      for (const message of response.msgs ?? []) {
+        signal.throwIfAborted();
+        if (!accepts(state.account, message)) continue;
+        // Ignore delayed commands from before the current binding or sent while paused.
+        if (message.create_time_ms && Number(message.create_time_ms) < state.acceptAfter) continue;
+        const key = String(message.message_id || message.client_id ||
+          createHash('sha256').update(JSON.stringify(message)).digest('hex'));
+        if (state.seen.includes(key)) continue;
+        // Reserve before executing. On crash don't run remote work a second time.
+        state.seen = [...state.seen.slice(-511), key];
+        await save();
+        try {
+          signal.throwIfAborted();
+          await assistant.handle(message);
+        } catch (error) {
+          signal.throwIfAborted();
+          const text = error instanceof Notice ? error.message : '操作或回传未完成，请检查文件、网络或回复“任务”查询。';
+          log(text);
+          await assistant.text(message.context_token, text).catch(() => log('微信回复失败'));
+        }
+        await save();
+      }
+      if (response.get_updates_buf && response.get_updates_buf !== state.cursor) {
+        state.cursor = response.get_updates_buf;
+        await save();
+      }
+    }
+    async function poll() {
+      let misses = 0;
+      while (!signal.aborted) {
+        try {
+          const response = await api.updates(state.account, state.cursor);
+          signal.throwIfAborted();
+          status = 'online';
+          await run(() => receive(response));
+          misses = 0;
+        } catch (error) {
+          signal.throwIfAborted();
+          if (error.expired) { stop('expired'); return; }
+          status = 'retry';
+          misses++;
+        }
+        await delay(misses ? Math.min(30000, 1000 * 2 ** Math.min(misses, 5)) : 400, null, { signal });
+      }
+    }
+    async function watch() {
+      while (!signal.aborted) {
+        await delay(3000, null, { signal });
+        if (state.tasks.some(t => t.watching)) await run(() => assistant.tick()).catch(() => {});
+      }
+    }
+    (async () => {
+      await mkdir(inbox.path, { mode: 0o700, recursive: true });
+      if (await realpath(inbox.path) !== inbox.path) throw Error('Unsafe inbox');
+      signal.throwIfAborted();
+      await Promise.all([poll(), watch()]);
+    })().catch(() => { if (!signal.aborted) stop('error'); });
+  }
+
+  async function login(api, code, signal) {
+    const until = Date.now() + 240000;
+    let host;
+    while (Date.now() < until) {
+      await delay(1000, null, { signal });
+      if (status === 'pin' && !pin) continue;
+      const digits = pin;
+      pin = undefined;
+      let info;
+      try { info = await api.poll(code, host, digits); }
+      catch (error) {
+        signal.throwIfAborted();
+        if (error.name === 'TimeoutError') continue;
+        throw error;
+      }
+      signal.throwIfAborted();
+      if (String(info.status).includes('need_verifycode')) { status = 'pin'; continue; }
+      if (info.status === 'scaned_but_redirect' && info.redirect_host) host = 'https://' + info.redirect_host;
+      if (info.status === 'confirmed') {
+        if (!info.ilink_user_id || !info.ilink_bot_id || !info.bot_token) throw Error('Missing binding');
+        return serialize(async () => {
+          signal.throwIfAborted();
+          if (state.account && info.ilink_user_id !== state.account.owner) {
+            stop('mismatch');
+            return;
+          }
+          const same = state.account?.bot === info.ilink_bot_id;
+          state.account = { token: info.bot_token, owner: info.ilink_user_id, bot: info.ilink_bot_id,
+            baseurl: info.baseurl, bucket: state.account?.bucket ?? randomUUID() };
+          if (!same) {
+            state.cursor = '';
+            state.seen = [];
+            state.acceptAfter = Date.now() - 5000;
+          }
+          state.paused = false;
+          log('已绑定本人微信');
+          await save();
+          start();
+        });
+      }
+      if (['expired','verify_code_blocked','binded_redirect'].includes(info.status)) break;
+      status = info.status === 'wait' ? 'waiting' : 'scanned';
+    }
+    stop('expired');
+  }
+
+  serialize(async () => {
+    try {
+      const stored = JSON.parse(await readFile(path, 'utf8'));
+      if (await realpath(path) !== path || !Array.isArray(stored.roots) || !stored.preferences) throw Error('Bad state');
+      state = stored;
+      if (state.paused) status = 'paused';
+      else start();
+    } catch (error) {
+      if (error.code !== 'ENOENT') { failed = true; stop('error'); }
+    }
+  });
+
+  const ready = chain;
+  function snapshot() {
+    return { status, qr, bound: !!state.account, roots: state.roots, preferences: state.preferences, events: state.events,
+      inbox: state.account ? join(dir, state.account.bucket, '微信收件箱') : '' };
+  }
+  async function change(args) {
+    if (failed || closed) throw new Notice('微信服务不可用，请检查配置并重启 DSH。');
+    if (args.op === 'connect') {
+      if (state.account && !['expired','mismatch','error'].includes(status)) throw new Notice('请先解除当前绑定。');
+      stop('loading');
+      controller = new AbortController();
+      const { signal } = controller;
+      const api = transport(signal);
+      try {
+        const result = await api.qr();
+        if (!result.qrcode || !result.qrcode_img_content || result.qrcode_img_content.length > 2500) throw Error('QR');
+        qr = 'data:image/png;base64,' + (await preview({ qr: result.qrcode_img_content }, undefined, signal)).toString('base64');
+        signal.throwIfAborted();
+        status = 'waiting';
+        login(api, result.qrcode, signal).catch(() => { if (!signal.aborted) stop('error'); });
+      } catch (error) {
+        stop('error');
+        throw error;
+      }
+      return;
+    }
+    if (args.op === 'pin') {
+      if (status !== 'pin' || !/^\d{4,10}$/u.test(args.pin)) throw new Notice('请填写手机显示的数字。');
+      pin = String(args.pin);
+      return;
+    }
+    if (args.op === 'unbind') {
+      stop('offline');
+      state = initial();
+      await save();
+      return;
+    }
+    if (!state.account) throw new Notice('请先扫码绑定微信。');
+    switch (args.op) {
+      case 'pause': case 'resume':
+        if (args.op === 'resume' && state.paused) state.acceptAfter = Date.now();
+        state.paused = args.op === 'pause';
+        log(state.paused ? '已暂停微信助手' : '已恢复微信助手');
+        break;
+      case 'add': {
+        const selected = await picker();
+        if (closed) return;
+        if (!selected) return;
+        const root = await authorize(selected, state.roots, dir);
+        state.roots.push(root);
+        log('已添加目录 · ' + root.path);
+        break;
+      }
+      case 'remove': case 'permission': {
+        const root = state.roots.find(r => r.id === args.id);
+        if (!root) throw new Notice('请重新选择目录。');
+        if (args.op === 'remove') {
+          state.roots = state.roots.filter(r => r !== root);
+          state.tasks = state.tasks.filter(t => !t.roots.includes(root.id));
+        } else {
+          if (!['write', 'send', 'model'].includes(args.key)) throw new Notice('未知权限。');
+          root[args.key] = args.enabled === true;
+        }
+        state.selection = [];
+        log('已调整目录授权 · ' + root.path);
+        break;
+      }
+      case 'option':
+        if (!Object.hasOwn(state.preferences, args.key)) throw new Notice('未知设置。');
+        state.preferences[args.key] = args.enabled === true;
+        log('已调整微信助手设置');
+        break;
+      default: throw new Notice('未知的微信操作。');
+    }
+    stop(state.paused ? 'paused' : 'offline');
+    await save();
+    start();
+  }
+  return {
+    async command(args) {
+      if (args.op === 'status') { await ready; return snapshot(); }
+      if (['pause', 'unbind', 'remove'].includes(args.op) ||
+        (['option','permission'].includes(args.op) && !args.enabled)) controller?.abort();
+      return serialize(async () => {
+        try { await change(args); }
+        catch (error) {
+          if (controller?.signal.aborted) start();
+          if (error instanceof Notice) throw error;
+          throw new Notice('操作未完成，请检查微信连接、目录权限和本机依赖。');
+        }
+        return snapshot();
+      });
+    },
+    close() { closed = true; stop('offline'); },
+  };
+}

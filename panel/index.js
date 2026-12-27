@@ -1,3 +1,4 @@
+import { service as wechatService } from './wechat/service.js';
 import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { createDrawingVision, createLookupVision } from './drawing-vision.js';
@@ -28,7 +29,7 @@ async function syncRuntimeDescriptor() {
   }
 }
 
-async function handleCommand(ctx, { agent, rawInput }, updateOnly = false) {
+async function handleCommand(ctx, { agent, rawInput }, wechat, updateOnly = false) {
   let workingOnFiles = false;
   try {
     if (rawInput.length > 500_000) throw Error('请求过长。');
@@ -48,6 +49,7 @@ async function handleCommand(ctx, { agent, rawInput }, updateOnly = false) {
     }
     let payload;
     switch (args.action) {
+      case 'wechat': payload = await wechat.command(args); break;
       case 'update': payload = updater.start(); break;
       case 'update-status': payload = updater.status(); break;
       case 'list': payload = await listJobs(); break;
@@ -78,21 +80,26 @@ async function handleCommand(ctx, { agent, rawInput }, updateOnly = false) {
 export function apply(ctx) {
   syncRuntimeDescriptor();
   ctx.effect(() => {
+    const wechat = wechatService(ctx, {
+      guard: () => updater.assertReady(),
+      active: delta => { fileOperationsInFlight += delta; },
+    });
     const unregister = ctx.commands.register({
       name: 'firecheck',
       description: '小X批次操作及结果查询',
       input: { hint: '{"action":"list"}' },
       recordInput: false,
-      handler: request => handleCommand(ctx, request),
+      handler: request => handleCommand(ctx, request, wechat),
     });
     const unregisterUpdate = ctx.commands.register({
       name: 'firecheck-update',
       description: '小X更新及状态查询',
       input: { hint: '{"action":"update-status"}' },
       recordInput: false,
-      handler: request => handleCommand(ctx, request, true),
+      handler: request => handleCommand(ctx, request, wechat, true),
     });
     return () => {
+      wechat.close();
       unregisterUpdate();
       unregister();
       stopJobs();

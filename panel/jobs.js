@@ -21,7 +21,7 @@ const trashing = new Set();
 const activeStatuses = new Set(['copying', 'running', 'exporting']);
 const windows = process.platform === 'win32';
 const localRuntime = join(workspace, '.venv', windows ? 'Scripts/python.exe' : 'bin/python');
-const runtime = windows || existsSync(localRuntime) ? localRuntime : join(homedir(), '.local/share/agent-runtimes/python-office/bin/python');
+export const runtime = windows || existsSync(localRuntime) ? localRuntime : join(homedir(), '.local/share/agent-runtimes/python-office/bin/python');
 const toolPaths = windows ? [join(process.env.ProgramFiles ?? 'C:\\Program Files', '7-Zip')] : ['/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'];
 const workerEnv = { ...process.env, PATH: [...toolPaths, process.env.PATH ?? ''].join(delimiter), PYTHONUTF8: '1' };
 const workbench = join(workspace, 'processors/workbench.py');
@@ -78,7 +78,7 @@ async function fileInputs(paths, entry, allowExternal) {
   return [...inputs.values()];
 }
 
-async function stage(dir, group, inputs) {
+async function stage(dir, group, inputs, stageInput) {
   const inbox = join(dir, group.name, 'inbox');
   await mkdir(inbox, { recursive: true, mode: 0o700 });
   for (const input of inputs) {
@@ -88,7 +88,11 @@ async function stage(dir, group, inputs) {
     for (;;) {
       const name = index === 1 ? input.name : `${stem} (${index})${extension}`;
       try {
-        await copyFile(input.path, join(inbox, name), constants.COPYFILE_EXCL);
+        if (stageInput) {
+          await stageInput(input.path, join(inbox, name));
+        } else {
+          await copyFile(input.path, join(inbox, name), constants.COPYFILE_EXCL);
+        }
         break;
       } catch (error) {
         if (error.code !== 'EEXIST') throw error;
@@ -160,7 +164,7 @@ function queue(dir, state, operation, options, prepare, readVision, sourceDir) {
   })();
 }
 
-export async function createJob({ kind, project, files, drawingMode = 'standard' }, { allowExternal = false, readVision } = {}) {
+export async function createJob({ kind, project, files, drawingMode = 'standard' }, { allowExternal = false, readVision, stageInput } = {}) {
   if (!Object.hasOwn(groups, kind) || !groups[kind].extensions) throw Error('请选择业务类型。');
   if (kind === 'drawings' && !['standard', 'fast'].includes(drawingMode)) throw Error('请选择图纸处理模式。');
   const title = typeof project === 'string' ? project.trim() : '';
@@ -176,7 +180,7 @@ export async function createJob({ kind, project, files, drawingMode = 'standard'
   const state = { id, kind, project: title, status: 'copying', createdAt: new Date().toISOString(), files: inputs.map(({ name, bytes }) => ({ name, bytes })) };
   if (kind === 'drawings') state.drawingMode = drawingMode;
   await writeJob(dir, state);
-  queue(dir, state, 'process', {}, () => stage(dir, group, inputs), kind === 'drawings' ? readVision : undefined);
+  queue(dir, state, 'process', {}, () => stage(dir, group, inputs, stageInput), kind === 'drawings' ? readVision : undefined);
   return state;
 }
 
@@ -557,7 +561,7 @@ export async function downloadArtifact({ kind, id, artifact }) {
   }
 }
 
-export async function openSource(id, index, kind = 'drawings') {
+export async function sourcePath(id, index, kind = 'drawings') {
   if (!['drawings', 'lookup'].includes(kind)) throw Error('不支持此批次的图纸预览。');
   const dir = batchDir(kind, id);
   const options = { index };
@@ -588,6 +592,17 @@ export async function openSource(id, index, kind = 'drawings') {
   });
   const target = await realpath(JSON.parse(output));
   if (!within(await realpath(dir), target)) throw Error('无法定位该批次的 PDF。');
+  return target;
+}
+
+export async function artifactPath(kind, id, artifact) {
+  const dir = batchDir(kind, id);
+  await canonicalBatchDir(dir);
+  return artifactTarget(dir, artifact);
+}
+
+export async function openSource(id, index, kind = 'drawings') {
+  const target = await sourcePath(id, index, kind);
   await desktopAction('open', [target]).catch(() => { throw Error('无法打开原图 PDF。'); });
 }
 
