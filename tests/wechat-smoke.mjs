@@ -41,7 +41,7 @@ async function wait(status) {
 try {
   await mkdir(agent.inbox.path);
   const folder = await authorize(root, [], join(workspace, 'private'));
-  state.roots.push({ ...folder, send: true, model: true });
+  state.roots.push(folder);
   const qr = await render({ qr: 'https://example.org/local-test' });
   assert.equal(qr.toString('hex', 0, 8), '89504e470d0a1a0a');
   const pdf = join(root, '测试楼_建筑_首层平面图.pdf');

@@ -7,12 +7,29 @@ import { workspace } from '../jobs.js';
 import { finderPermission, testFolderWindow } from './folder.js';
 import { Assistant } from './actions.js';
 import { link, Notice } from './ilink.js';
-import { authorize, chooseDirectory, render, screenPermission } from './files.js';
+import { authorize, chooseDirectory, folderPermissions, render, screenPermission } from './files.js';
 
 const storage = join(homedir(), '.xiaox-wechat', createHash('sha256').update(workspace).digest('hex').slice(0, 20));
+const features = Object.freeze({ chat: true, screen: true, inboxModel: true });
+
+// Older installations stored individual switches. Only upgrade directories the
+// owner already chose. Keep the binding, pause state, cursor and tasks intact.
+function enableFeatures(state) {
+  let changed = false;
+  function enable(target, defaults) {
+    if (Object.keys(defaults).some(key => target[key] !== true)) {
+      Object.assign(target, defaults);
+      changed = true;
+    }
+  }
+  enable(state.preferences, features);
+  for (const root of state.roots) enable(root, folderPermissions);
+  return changed;
+}
+
 const initial = () => ({
   account: null, paused: false, cursor: '', seen: [], roots: [], selection: [], tasks: [], sequence: 0,
-  preferences: { chat: true, screen: false, inboxModel: false }, events: [],
+  preferences: { ...features }, events: [],
 });
 
 export function accepts(account, message) {
@@ -208,6 +225,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       const stored = JSON.parse(await readFile(path, 'utf8'));
       if (await realpath(path) !== path || !Array.isArray(stored.roots) || !stored.preferences) throw Error('Bad state');
       state = stored;
+      if (enableFeatures(state)) await save();
       if (state.paused) status = 'paused';
       else start();
     } catch (error) {
@@ -254,13 +272,12 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
     }
     if (!state.account) throw new Notice('请先扫码绑定微信。');
     if (args.op === 'test-folder') {
-      if (!state.preferences.screen) throw new Notice('请先开启电脑截屏。');
       log(await testFolderWindow());
       if (process.platform === 'darwin') finderReady = true;
       return;
     }
     if (args.op === 'request-access' || args.op === 'request-finder') {
-      if (!state.preferences.screen || process.platform !== 'darwin') throw new Notice('请先在 Mac 上开启电脑截屏。');
+      if (process.platform !== 'darwin') throw new Notice('访达仅适用于 Mac。');
       const request = args.op === 'request-access';
       const result = await finderPermission(request ? 'access' : 'finder');
       if (request) finderAccess = result.access ?? 'unknown';
@@ -271,7 +288,6 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       return;
     }
     if (args.op === 'request-screen' || args.op === 'check-screen') {
-      if (!state.preferences.screen) throw new Notice('请先开启电脑截屏。');
       screenAccess = await screenPermission(args.op === 'request-screen');
       finderAccess = (await finderPermission())?.access ?? null;
       return;
@@ -291,26 +307,15 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         log('已添加目录 · ' + root.path);
         break;
       }
-      case 'remove': case 'permission': {
+      case 'remove': {
         const root = state.roots.find(r => r.id === args.id);
         if (!root) throw new Notice('请重新选择目录。');
-        if (args.op === 'remove') {
-          state.roots = state.roots.filter(r => r !== root);
-          state.tasks = state.tasks.filter(t => !t.roots.includes(root.id));
-        } else {
-          if (!['write', 'send', 'model'].includes(args.key)) throw new Notice('未知权限。');
-          root[args.key] = args.enabled === true;
-        }
+        state.roots = state.roots.filter(r => r !== root);
+        state.tasks = state.tasks.filter(t => !t.roots.includes(root.id));
         state.selection = [];
-        log('已调整目录授权 · ' + root.path);
+        log('已移除目录 · ' + root.path);
         break;
       }
-      case 'option':
-        if (!Object.hasOwn(state.preferences, args.key)) throw new Notice('未知设置。');
-        state.preferences[args.key] = args.enabled === true;
-        if (args.key === 'screen') { screenAccess = null; finderAccess = null; finderReady = false; }
-        log('已调整微信助手设置');
-        break;
       default: throw new Notice('未知的微信操作。');
     }
     stop(state.paused ? 'paused' : 'offline');
@@ -327,8 +332,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         }
         return snapshot();
       }
-      if (['pause', 'unbind', 'remove'].includes(args.op) ||
-        (['option','permission'].includes(args.op) && !args.enabled)) controller?.abort();
+      if (['pause', 'unbind', 'remove'].includes(args.op)) controller?.abort();
       return serialize(async () => {
         try { await change(args); }
         catch (error) {

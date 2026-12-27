@@ -21,7 +21,7 @@ async function fixture(t) {
   await Promise.all(folders.map(folder => mkdir(folder)));
   const dir = join(temp, 'storage');
   const roots = await Promise.all(folders.map(root => authorize(root, [], dir)));
-  const inbox = { ...roots.pop(), id: 'inbox', send: true, write: true };
+  const inbox = { ...roots.pop(), id: 'inbox', model: false };
   const state = { roots, account, selection: [], tasks: [], preferences: { chat: true }, sequence: 0 };
   const texts = [], files = [];
   const api = { text: async (_, context, text) => texts.push(text),
@@ -95,6 +95,7 @@ test('multiple roots prevent traversal, aliasing, replacement, hidden paths and 
   for (const name of ['../其他.pdf', '别名.pdf', '链接.pdf', '.hidden.pdf', '子目录/../原件.pdf'])
     await assert.rejects(locate(first, name));
   const entry = await locate(first, '原件.pdf');
+  first.send = false;
   await send('查找 原件');
   await assert.rejects(send('发送 1'), /权限/);
   first.send = true;
@@ -207,6 +208,8 @@ test('binding, QR privacy, duplicate suppression, pause, persistence and unbind'
   for (let i = 0; i < 60 && !replies.length; i++) await delay(50);
   const value = await first.command({ op: 'add', path: '/' });
   assert.equal(value.roots[0].path, roots[0].path);
+  assert.deepEqual(value.preferences, { chat: true, screen: true, inboxModel: true });
+  for (const key of ['send', 'write', 'model']) assert.equal(value.roots[0][key], true);
   assert.equal(value.status, 'online');
   assert.ok(!JSON.stringify(value).includes('private-token'));
   assert.equal(replies.length, 1);
@@ -221,6 +224,31 @@ test('binding, QR privacy, duplicate suppression, pause, persistence and unbind'
   assert.equal((await second.command({ op: 'resume' })).status, 'online');
   assert.equal((await second.command({ op: 'unbind' })).bound, false);
   assert.ok(!(await readFile(file, 'utf8')).includes('private-token'));
+});
+
+test('upgrade enables all features on selected folders without resuming or dropping the existing binding', async t => {
+  const { state, dir } = await fixture(t);
+  await mkdir(dir);
+  const path = join(dir, 'state.json');
+  const stored = { ...state, account: { ...account, bucket: 'local' }, paused: true, cursor: 'old-cursor', seen: ['one'], events: [],
+    preferences: { chat: false, screen: false, inboxModel: false },
+    roots: state.roots.map(r => ({ ...r, send: false, write: false, model: false })),
+    tasks: [{ no: 1, roots: [state.roots[0].id] }] };
+  await writeFile(path, JSON.stringify(stored));
+  const bot = service({}, { dir, transport: () => assert.fail('paused account must not connect') });
+  t.after(() => bot.close());
+  const status = await bot.command({ op: 'status' });
+  assert.equal(status.status, 'paused');
+  assert.equal(status.bound, true);
+  const expected = { ...stored, preferences: { chat: true, screen: true, inboxModel: true }, roots: state.roots };
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), expected);
+  for (const op of ['permission', 'option']) {
+    await assert.rejects(bot.command({ op, key: 'send', id: state.roots[0].id, enabled: false }), /未知/);
+  }
+  const after = await bot.command({ op: 'remove', id: stored.roots[0].id });
+  assert.deepEqual(after.roots, [state.roots[1]]);
+  assert.equal(after.status, 'paused');
+  assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).tasks, []);
 });
 
 test('long jobs post one halfway update and suppress repeat delivery after completion', async t => {
@@ -304,6 +332,7 @@ test('authorized folder pages and current selection produce metadata only, no sc
   };
   await send('列表截图');
   assert.match(texts.at(-1), /请选择授权/);
+  root.send = false;
   await assert.rejects(send('文件夹截图 1'), /允许发送/);
   root.send = true;
   await send('第一个文件夹截图');
@@ -353,6 +382,7 @@ test('real window is preferred, manual page boundaries, row selection, all remai
     return pageImage(page);
   };
   await writeFile(join(root.path, '样例4.pdf'), '4');
+  root.send = false;
   await assert.rejects(send('文件夹截图 1'), /允许发送/);
   assert.deepEqual(calls, []);
   root.send = true;

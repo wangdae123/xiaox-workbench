@@ -10,7 +10,7 @@ import { Notice } from './ilink.js';
 const exec = promisify(execFile);
 const helper = join(workspace, '.venv', 'finder_capture');
 const reasons = {
-  screen: '请在电脑上开启截屏并允许系统录屏',
+  screen: '请检查电脑的系统录屏权限',
   accessibility: '请在小 X 微信助手申请辅助功能权限',
   document: '未能核对访达窗口的目录',
   layout: '没有找到唯一的文件列表，请切换至列表视图并加宽窗口',
@@ -176,7 +176,7 @@ export class FolderBrowser {
   async show(current, page, context, all = false) {
     const a = this.owner;
     const root = a.root(current.id);
-    if (!root.send) throw new Notice('请在电脑上为这个目录开启“允许发送”。');
+    if (!root.send) throw new Notice('此目录不允许发送，请重新添加文件夹。');
     const before = await fingerprint(root);
     const folder = { ...root, path: current.path, identity: current.identity ?? root.identity };
     const version = await fingerprint(folder);

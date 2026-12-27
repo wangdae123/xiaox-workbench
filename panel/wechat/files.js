@@ -71,6 +71,8 @@ export function supported(name) {
   return safePart(name) && types.has(extname(name).toLowerCase()) && Buffer.byteLength(name) <= 220;
 }
 
+export const folderPermissions = Object.freeze({ send: true, write: true, model: true });
+
 export async function authorize(path, existing, storage) {
   const root = await realpath(path);
   const info = await lstat(root, { bigint: true });
@@ -79,7 +81,7 @@ export async function authorize(path, existing, storage) {
     || root.split(sep).some(s => s.startsWith('.'))
     || excluded.some(p => contains(p, root) || contains(root, p)))
     throw new Notice('请选独立的项目子目录，避开系统根目录、隐藏目录、小 X 工作区和已授权目录。');
-  return { id: randomUUID(), path: root, identity: info.dev + ':' + info.ino, send: false, write: false, model: false };
+  return { id: randomUUID(), path: root, identity: info.dev + ':' + info.ino, ...folderPermissions };
 }
 
 export async function checkRoot(root) {

@@ -267,7 +267,6 @@ window.__ModuleLoader__.load({
       .fc-wechat { display:grid; gap:16px; overflow-wrap:anywhere; }
       .fc-wechat .fc-section-head { margin:0; }
       .fc-wx-row { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:12px; padding-top:14px; border-top:1px solid var(--fc-border); }
-      .fc-wx-row .fc-targets { margin-top:10px; }
       .fc-wx-state { color:var(--fc-muted); font-size:13px; margin-top:5px; }
       .fc-wx-state::before { content:''; display:inline-block; width:8px; height:8px; border-radius:50%; background:currentColor; margin-right:6px; }
       .fc-wx-state[data-on=true]::before { background:#139767; }
@@ -1029,13 +1028,9 @@ window.__ModuleLoader__.load({
         catch (reason) { setError(reason.message); }
         finally { setBusy(false); setPin(''); }
       }
-      function toggle(target, key, label, id) {
-        return h('label', null, h('input', { type: 'checkbox', checked: target[key], disabled: busy,
-          onChange: event => act(id ? 'permission' : 'option', { key, id, enabled: event.target.checked }) }), label);
-      }
       if (!data) return h('div', { role: 'status', className: 'fc-card fc-empty' }, error || '正在读取连接状态…',
         error ? button('重试', () => act('status'), { disabled: busy }) : null);
-      const { status, qr, bound, preferences, roots } = data;
+      const { status, qr, bound, roots } = data;
       const reconnect = ['expired', 'error', 'mismatch'].includes(status);
       return h('div', { className: 'fc-wechat' },
         error ? h('p', { role: 'alert', className: 'fc-error' }, error) : null,
@@ -1067,24 +1062,19 @@ window.__ModuleLoader__.load({
           h('section', { className: 'fc-card fc-body' },
             h('div', { className: 'fc-section-head' }, h('h2', null, '授权文件夹 · ' + roots.length),
               button('＋ 添加文件夹', () => act('add'), { primary: true, disabled: busy })),
-            h('p', { className: 'fc-subtle' }, '添加后允许微信查看匹配的文件名。发送权限包括原件、截图和处理结果。新增文件仅允许确认后复制，不覆盖同名文件。'),
+            h('p', { className: 'fc-subtle' }, '添加文件夹即允许本人微信查找、发送、截图、复制文件和处理图纸与清单。复制前需在微信确认，不覆盖同名文件。'),
             roots.map((root, i) => h('div', { key: root.id, className: 'fc-wx-row' },
-              h('div', null, h('strong', null, (i + 1) + ' · ' + root.path),
-                h('div', { className: 'fc-targets' },
-                  toggle(root, 'send', '允许发送', root.id), toggle(root, 'write', '新增文件', root.id),
-                  toggle(root, 'model', 'DeepSeek 图纸识别', root.id))),
+              h('strong', null, (i + 1) + ' · ' + root.path),
               button('移除', () => act('remove', { id: root.id }), { disabled: busy }))),
             h('p', { className: 'fc-subtle' }, '微信收件箱 · ' + data.inbox)),
           h('section', { className: 'fc-card fc-body' },
             h('h2', null, '功能与隐私'),
-            h('div', { className: 'fc-targets' }, toggle(preferences, 'chat', 'DSH 自然语言'),
-              toggle(preferences, 'inboxModel', '收件箱图纸识别'), toggle(preferences, 'screen', '电脑截屏')),
-            h('p', { className: 'fc-subtle' }, '自然语言会向 DeepSeek 发送消息和简短上下文。图纸识别会发送图块，可能覆盖整页。“列表截图”生成查找结果图片，无需录屏权限。'),
-            h('p', { className: 'fc-subtle' }, '开启电脑截屏后，微信发送“文件夹截图 1”会打开第一个授权目录，截取文件列表区域。可回复“上一页”“下一页”“全部截图”或“停止截图”。'),
-            preferences.screen ? h('div', { className: 'fc-wx-row' },
+            h('p', { className: 'fc-subtle' }, '自然语言和图纸识别已启用。DeepSeek 会接收自然语言消息和简短上下文，识别图纸时会接收图块，可能覆盖整页。'),
+            h('p', { className: 'fc-subtle' }, '微信发送“文件夹截图 1”会打开第一个授权目录，截取文件列表区域。可回复“上一页”“下一页”“全部截图”或“停止截图”。'),
+            h('div', { className: 'fc-wx-row' },
               h('p', { className: 'fc-subtle', role: 'status' }, tested || '用临时示例文件检查真实截图和翻页，不发送微信消息。'),
-              button('本机测试翻页', () => act('test-folder'), { disabled: busy })) : null,
-            preferences.screen && data.finderAccess !== null ? h('div', { className: 'fc-wx-row' },
+              button('本机测试翻页', () => act('test-folder'), { disabled: busy })),
+            data.finderAccess !== null ? h('div', { className: 'fc-wx-row' },
               h('div', null, h('strong', null, '访达窗口截图'),
                 h('p', { className: 'fc-subtle' }, data.finderAccess === true ? '已允许辅助功能，可控制翻页。'
                   : data.finderAccess === false ? '请在系统设置 → 隐私与安全性 → 辅助功能中允许 DeepSeek Harness 控制翻页。'
@@ -1093,7 +1083,7 @@ window.__ModuleLoader__.load({
                 data.finderAccess === false ? button('申请辅助功能', () => act('request-access'), { disabled: busy }) : null,
                 button(data.finderReady ? '访达已连接' : '检测访达', () => act('request-finder'), { disabled: busy }),
                 button('重新检测权限', () => act('check-screen'), { disabled: busy }))) : null,
-            preferences.screen ? h('div', { className: 'fc-wx-row' },
+            h('div', { className: 'fc-wx-row' },
               h('p', { className: 'fc-subtle' }, '微信发送“电脑截图”后，按提示确认。截图可能包含其他窗口。'),
               data.screenAccess === 'allowed' ? h('strong', null, 'macOS 已允许截屏') : data.screenAccess ?
                 h(React.Fragment, null,
@@ -1102,7 +1092,7 @@ window.__ModuleLoader__.load({
                     : '未能检测系统截屏权限，请检查本机 Python 环境。'),
                   h('div', { className: 'fc-actions' },
                     button('申请截屏权限', () => act('request-screen'), { primary: true, disabled: busy }),
-                    button('重新检测', () => act('check-screen'), { disabled: busy }))) : null) : null),
+                    button('重新检测', () => act('check-screen'), { disabled: busy }))) : null)),
           h('section', { className: 'fc-card fc-body' }, h('h2', null, '最近活动'),
             data.events.slice(0, 10).map((item, i) => h('p', { key: i, className: 'fc-subtle' },
               dateTime.format(new Date(item.time)) + '　' + item.text)))) : null);

@@ -99,7 +99,7 @@ export class Assistant {
     const local = this.pending && /^\d{6}$/u.test(text) ? { action: 'confirm', pin: text } : command(text);
     let intent = local;
     if (!intent) {
-      requireThat(this.state.preferences.chat, '请回复“菜单”使用本地指令，或在电脑上开启 DSH 自然语言。');
+      requireThat(this.state.preferences.chat, '自然语言暂不可用，请回复“菜单”使用本地指令。');
       const history = this.state.tasks.slice(-6).map(({ no, kind }) => ({ no, kind }));
       intent = await this.planner(this.ctx, text, { history, fileCount: this.state.selection.length,
         previous: this.previous }, this.signal);
@@ -152,7 +152,7 @@ export class Assistant {
       if (!root) return this.text(context, roots.length
         ? '请选择授权文件夹，例如“文件夹截图 1”。\n' + roots.map((r, i) => (i + 1) + '. ' + basename(r.path)).join('\n')
         : '请先在电脑上添加文件夹，或回复“查找 关键词”查找收件箱文件。');
-      requireThat(root.send, '请在电脑上为这个目录开启“允许发送”。');
+      requireThat(root.send, '此目录不允许发送，请重新添加文件夹。');
       const { matches, truncated } = await search([root], '', this.signal, !intent.direct);
       requireThat(matches.length, '该目录下没有可列出的支持格式文件。');
       const page = intent.page ?? 1;
@@ -185,7 +185,7 @@ export class Assistant {
     const entry = operation && at(this.state.selection, intent.index);
     const dest = operation && at(this.state.roots, intent.to);
     requireThat(operation ? dest.write && this.root(entry.root).send : this.state.preferences.screen,
-      operation ? '请先在电脑上开启所需权限。' : '请在小 X → 微信助手 → 功能与隐私中开启“电脑截屏”权限。');
+      operation ? '文件夹权限不可用，请检查授权目录。' : '电脑截屏权限不可用，请检查系统授权。');
     const pin = String(randomInt(100000, 1000000));
     this.pending = { entry, dest, pin, until: Date.now() + 60000 };
     if (!operation) this.log('电脑截屏 · 等待微信确认');
@@ -230,7 +230,7 @@ export class Assistant {
     requireThat(Array.isArray(indices) && indices.length >= 1 && indices.length <= 10);
     const entries = indices.map(n => at(this.state.selection, n));
     const roots = entries.map(e => this.root(e.root));
-    requireThat(roots.every(r => r.send), '目录只允许查找，请先在电脑上开启微信发送权限。');
+    requireThat(roots.every(r => r.send), '目录发送权限不可用，请重新添加文件夹。');
     this.signal.throwIfAborted();
     const entry = entries[0];
     if (!processing) {
@@ -259,7 +259,7 @@ export class Assistant {
   }
 
   checkModel(roots) {
-    requireThat(roots.every(r => r.model), '图纸可能发送图块给 DeepSeek。请在电脑上开启图纸识别授权。');
+    requireThat(roots.every(r => r.model), '图纸识别授权不可用，请检查授权目录。');
   }
 
   async track(job, roots, context) {
