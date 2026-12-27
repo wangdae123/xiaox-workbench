@@ -118,6 +118,64 @@ def test_pdf_real_replacement():
         assert '第二页正文' in doc[1].get_text()
 
 
+def test_pdf_table_uses_embedded_mixed_width_font_and_preserves_unchanged_pixels():
+    # This font has half-width digits. A generic CJK replacement would overflow.
+    text = '春江小学66号J-4'
+    font = pymupdf.Font('china-s')
+    with pymupdf.open() as doc:
+        page = doc.new_page(width=260, height=160)
+        page.insert_font(fontname='F2', fontbuffer=font.buffer)
+        page.insert_text((22, 53), text, fontname='F2', fontsize=12)
+        right = 22 + font.text_length(text, fontsize=12) + 3
+        assert right < 22 + 12 * len(text)
+        page.draw_line((right, 32), (right, 65), width=.6)
+        page.insert_text((22, 91), '春江中学', fontname='F2', fontsize=12)
+        source = doc.tobytes()
+        ref = page.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=(78, 35, 230, 65))
+    updated = edit(source, 'pdf', [dict(id='P1.1', old='小学', new='中学')])
+    with pymupdf.open(stream=updated, filetype='pdf') as doc:
+        page = doc[0]
+        line = next(s for b in page.get_text('dict')['blocks'] for l in b['lines']
+                    for s in l['spans'] if '66' in s['text'])
+        assert line['text'] == '春江中学66号J-4'
+        assert line['font'] == font.name and line['size'] == 12
+        assert line['origin'] == (22, 53) and line['bbox'][2] < right
+        assert ref.samples == page.get_pixmap(matrix=pymupdf.Matrix(2, 2), clip=(78, 35, 230, 65)).samples
+
+
+def test_pdf_refuses_overflow_in_rectangular_cell_and_unsupported_glyphs():
+    import pytest
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.draw_rect((20, 30, 88, 60))
+        page.insert_text((23, 50), '1234567890', fontsize=12, fontname='tiro')
+        source = doc.tobytes()
+    with pytest.raises(Refused, match='超出'):
+        edit(source, 'pdf', [dict(id='P1.1', old='1234567890', new='123456789012')])
+    with pytest.raises(Refused, match='字体'):
+        edit(source, 'pdf', [dict(id='P1.1', old='1234567890', new='中文')])
+    updated = edit(source, 'pdf', [dict(id='P1.1', old='1234567890', new='12345678901')])
+    with pymupdf.open(stream=updated, filetype='pdf') as doc:
+        line = doc[0].get_text('dict')['blocks'][0]['lines'][0]['spans'][0]
+        assert line['font'] == 'Times-Roman' and 11 < line['size'] <= 12
+        assert line['bbox'][2] < 88
+
+
+def test_pdf_last_use_of_embedded_font_retains_style():
+    with pymupdf.open() as doc:
+        page = doc.new_page()
+        page.insert_font(fontname='F1', fontbuffer=pymupdf.Font('tibo').buffer)
+        page.insert_text((40, 70), 'Budget 2025', fontname='F1', fontsize=12, color=(.2, .3, .4))
+        style = page.get_text('dict')['blocks'][0]['lines'][0]['spans'][0]
+        source = doc.tobytes()
+    updated = edit(source, 'pdf', [dict(id='P1.1', old='2025', new='2026')])
+    with pymupdf.open(stream=updated, filetype='pdf') as doc:
+        line = doc[0].get_text('dict')['blocks'][0]['lines'][0]['spans'][0]
+        assert line['text'] == 'Budget 2026'
+        for key in ('font', 'origin', 'size', 'color'):
+            assert line[key] == style[key]
+
+
 def test_reject_unsafe_and_mismatched_changes():
     import pytest
     for formula in ['=WEBSERVICE("example")', '=HYPERLINK("external")', '=Sheet2!A1', '=cmd|1!A1']:

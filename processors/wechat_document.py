@@ -338,47 +338,11 @@ def pdf_document(data, instruction, plan):
         if plan is None:
             return {'blocks': blocks.texts, 'noTextPages': no_text}
         changes = blocks.changes(plan, instruction)
-        by_page = {}
-        for key, value in changes.items():
-            n, span, spans = blocks.targets[key]
-            check(span['horizontal'] and '\n' not in value and '\t' not in value,
-                  'PDF 暂支持横排单行修改。需要重新排版时请发 Word。')
-            rect = pdf.Rect(span['bbox'])
-            point = pdf.Point(span['origin'])
-            # Erase actual text objects, never cover text with a white overlay.
-            cut = pdf.Rect(rect.x0 + .1, rect.y0 + rect.height * .28,
-                           rect.x1 - .1, rect.y1 - rect.height * .28)
-            check(not cut.is_empty and not any(cut.intersects(pdf.Rect(other['bbox'])) for other in spans if other is not span),
-                  '文字存在重叠，无法安全替换。请提供 Word 原稿。')
-            font = ('china-s' if not value.isascii() else ('hebo' if span['flags'] & 16 else 'helv'))
-            width = pdf.get_text_length(value, fontname=font, fontsize=span['size'])
-            available = rect.width + 0.5
-            if width > available:
-                room = doc[n].cropbox.width - point.x - 2
-                for other in spans:
-                    box = pdf.Rect(other['bbox'])
-                    if box.x0 >= rect.x1 and box.y0 < rect.y1 and box.y1 > rect.y0:
-                        room = min(room, box.x0 - point.x - 1)
-                available = max(available, min(rect.width * 1.35, room))
-            scale = min(1, available / width) if width else 1
-            check(scale >= .72, '新文字超出 PDF 的可用空间，请缩短文字或提供 Word 原稿。')
-            by_page.setdefault(n, []).append((cut, point, value, font, span['size'] * scale, pdf.sRGB_to_pdf(span['color'])))
-        for n, updates in by_page.items():
-            page = doc[n]
-            for cut, *_ in updates:
-                page.add_redact_annot(cut, fill=False, cross_out=False)
-            page.apply_redactions(images=0, graphics=0, text=0)
-            for _, point, value, font, size, color in updates:
-                if value:
-                    page.insert_text(point, value, fontname=font, fontsize=size, color=color)
-        result = doc.tobytes(garbage=2, deflate=True)
-        with pdf.open(stream=result, filetype='pdf') as copy:
-            check(len(copy) == len(doc))
-            for n, updates in by_page.items():
-                written = ''.join(copy[n].get_text().split())
-                check(all(''.join(u[2].split()) in written for u in updates),
-                      'PDF 回读校验失败，可能存在字体或排版问题。请改用 Word。')
-        return result, len(changes)
+        from wechat_pdf import apply, LayoutError
+        try:
+            return apply(doc, blocks, changes), len(changes)
+        except LayoutError as exc:
+            raise Refused(str(exc)) from exc
 
 
 def process(data, options):
