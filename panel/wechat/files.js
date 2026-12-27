@@ -82,7 +82,7 @@ export async function authorize(path, existing, storage) {
   return { id: randomUUID(), path: root, identity: info.dev + ':' + info.ino, send: false, write: false, model: false };
 }
 
-async function checkRoot(root) {
+export async function checkRoot(root) {
   const info = await lstat(root.path, { bigint: true });
   if (!info.isDirectory() || await realpath(root.path) !== root.path ||
       (root.identity && root.identity !== info.dev + ':' + info.ino)) throw denied();
@@ -150,7 +150,7 @@ export async function addFile(root, name, bytes, signal) {
   return locate(root, name);
 }
 
-export async function search(roots, query, signal) {
+export async function search(roots, query, signal, recursive = true) {
   const matches = [];
   const words = query.normalize('NFC').toLowerCase().split(/\s+/u).filter(Boolean);
   let count = 0;
@@ -168,7 +168,7 @@ export async function search(roots, query, signal) {
         if (++count > 10000) break;
         if (!safePart(item.name) || item.isSymbolicLink()) continue;
         const name = join(dir, item.name);
-        if (item.isDirectory() && name.split(sep).length <= 10) dirs.push(name);
+        if (recursive && item.isDirectory() && name.split(sep).length <= 10) dirs.push(name);
         if (!item.isFile() || !supported(item.name)) continue;
         const label = join(basename(root.path), name).normalize('NFC').toLowerCase();
         if (!words.every(word => label.includes(word))) continue;

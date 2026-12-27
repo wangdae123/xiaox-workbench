@@ -4,6 +4,7 @@ import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { workspace } from '../jobs.js';
+import { finderPermission, testFolderWindow } from './folder.js';
 import { Assistant } from './actions.js';
 import { link, Notice } from './ilink.js';
 import { authorize, chooseDirectory, render, screenPermission } from './files.js';
@@ -20,10 +21,12 @@ export function accepts(account, message) {
 }
 
 export function service(ctx, { dir = storage, transport = link, picker = chooseDirectory, preview = render,
-  guard = () => {}, active = () => {}, backend } = {}) {
+  guard = () => {}, active = () => {}, backend, capture } = {}) {
   let state = initial();
   let status = 'offline';
   let screenAccess = null;
+  let finderAccess = null;
+  let finderReady = false;
   let qr = '';
   let controller;
   let pin;
@@ -68,7 +71,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
     const api = transport(signal);
     const inbox = { id: 'inbox', write: true, send: true, model: state.preferences.inboxModel,
       path: join(dir, state.account.bucket, '微信收件箱') };
-    const assistant = new Assistant({ ctx, state, inbox, signal, api, save, log, backend, preview });
+    const assistant = new Assistant({ ctx, state, inbox, signal, api, save, log, backend, preview, capture });
     async function run(fn) {
       await serialize(async () => {
         signal.throwIfAborted();
@@ -123,6 +126,23 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         await delay(misses ? Math.min(30000, 1000 * 2 ** Math.min(misses, 5)) : 400, null, { signal });
       }
     }
+    // Release the queue between pages so a stop message can run before the next capture.
+    async function pages() {
+      while (!signal.aborted) {
+        await delay(950, null, { signal });
+        if (!assistant.browser.series) continue;
+        await run(async () => {
+          if (!assistant.browser.series) return;
+          try { await assistant.browser.more(); }
+          catch {
+            signal.throwIfAborted();
+            assistant.browser.series = null;
+            log('连续截图中断，请检查微信连接。');
+          }
+          await save();
+        });
+      }
+    }
     async function watch() {
       while (!signal.aborted) {
         await delay(3000, null, { signal });
@@ -133,7 +153,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       await mkdir(inbox.path, { mode: 0o700, recursive: true });
       if (await realpath(inbox.path) !== inbox.path) throw Error('Unsafe inbox');
       signal.throwIfAborted();
-      await Promise.all([poll(), watch()]);
+      await Promise.all([poll(), watch(), pages()]);
     })().catch(() => { if (!signal.aborted) stop('error'); });
   }
 
@@ -197,7 +217,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
 
   const ready = chain;
   function snapshot() {
-    return { status, qr, screenAccess, bound: !!state.account, roots: state.roots, preferences: state.preferences, events: state.events,
+    return { status, qr, screenAccess, finderAccess, finderReady, bound: !!state.account, roots: state.roots, preferences: state.preferences, events: state.events,
       inbox: state.account ? join(dir, state.account.bucket, '微信收件箱') : '' };
   }
   async function change(args) {
@@ -233,9 +253,27 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       return;
     }
     if (!state.account) throw new Notice('请先扫码绑定微信。');
+    if (args.op === 'test-folder') {
+      if (!state.preferences.screen) throw new Notice('请先开启电脑截屏。');
+      log(await testFolderWindow());
+      if (process.platform === 'darwin') finderReady = true;
+      return;
+    }
+    if (args.op === 'request-access' || args.op === 'request-finder') {
+      if (!state.preferences.screen || process.platform !== 'darwin') throw new Notice('请先在 Mac 上开启电脑截屏。');
+      const request = args.op === 'request-access';
+      const result = await finderPermission(request ? 'access' : 'finder');
+      if (request) finderAccess = result.access ?? 'unknown';
+      else finderReady = !!result.finder;
+      if (result.error) throw new Notice(result.error === 'accessibility'
+        ? '请先在系统设置 → 隐私与安全性 → 辅助功能中允许 DeepSeek Harness。'
+        : '无法检测访达，请检查本机截图组件和系统授权。');
+      return;
+    }
     if (args.op === 'request-screen' || args.op === 'check-screen') {
       if (!state.preferences.screen) throw new Notice('请先开启电脑截屏。');
       screenAccess = await screenPermission(args.op === 'request-screen');
+      finderAccess = (await finderPermission())?.access ?? null;
       return;
     }
     switch (args.op) {
@@ -270,7 +308,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       case 'option':
         if (!Object.hasOwn(state.preferences, args.key)) throw new Notice('未知设置。');
         state.preferences[args.key] = args.enabled === true;
-        if (args.key === 'screen') screenAccess = null;
+        if (args.key === 'screen') { screenAccess = null; finderAccess = null; finderReady = false; }
         log('已调整微信助手设置');
         break;
       default: throw new Notice('未知的微信操作。');
@@ -283,8 +321,10 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
     async command(args) {
       if (args.op === 'status') {
         await ready;
-        if (process.platform === 'darwin' && state.account && state.preferences.screen && !screenAccess)
-          screenAccess = await screenPermission();
+        if (process.platform === 'darwin' && state.account && state.preferences.screen) {
+          if (!screenAccess) screenAccess = await screenPermission();
+          if (finderAccess !== true) finderAccess = (await finderPermission()).access ?? 'unknown';
+        }
         return snapshot();
       }
       if (['pause', 'unbind', 'remove'].includes(args.op) ||

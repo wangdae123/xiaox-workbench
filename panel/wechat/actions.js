@@ -4,6 +4,7 @@ import * as jobs from '../jobs.js';
 import { createDrawingVision, createLookupVision } from '../drawing-vision.js';
 import { command, help, interpret } from './intent.js';
 import { addFile, locate, readChosen, readSafe, render, search, stageChosen, supported } from './files.js';
+import { FolderBrowser } from './folder.js';
 import { Notice } from './ilink.js';
 
 const titles = { drawings: '图纸整理', lookup: '图纸查找', equipment: '设备清单' };
@@ -16,6 +17,7 @@ function requireThat(ok, message = '参数无效，请回复“菜单”查看�
 }
 function at(entries, number) {
   requireThat(Number.isInteger(number) && number > 0 && number <= entries.length, '编号无效，请先查询列表。');
+  requireThat(entries[number - 1], '无法核对此行，请回复“查找 文件名”后再操作。');
   return entries[number - 1];
 }
 
@@ -43,7 +45,8 @@ function review(task, job, page = 1) {
 }
 
 export class Assistant {
-  constructor({ ctx, state, inbox, api, signal, save, log, backend = jobs, planner = interpret, preview = render }) {
+  constructor({ ctx, state, inbox, api, signal, save, log, backend = jobs, planner = interpret, preview = render, capture }) {
+    this.browser = new FolderBrowser(this, capture);
     Object.assign(this, { ctx, state, inbox, api, signal, save, log, backend, planner, preview });
   }
 
@@ -77,6 +80,7 @@ export class Assistant {
     const files = items.filter(i => i.type === 4 || i.type === 2);
     const text = items.map(i => i.text_item?.text || i.voice_item?.text || '').join(' ').trim();
     if (files.length) {
+      this.browser.clear();
       requireThat(files.length <= 5, '请每次发送不超过 5 个附件。');
       const entries = [];
       this.state.selection = [];
@@ -107,8 +111,14 @@ export class Assistant {
     switch (intent.action) {
       case 'help': return reply(help);
       case 'chooseScreenshot': return reply('要截哪一项？请回复“电脑截图”“列表截图”或“文件夹截图 1”。要看第 1 份 PDF 或图片，请回复“截图 1”。');
+      case 'folder': case 'turn': case 'allPages': case 'enter': case 'parent':
+        return this.browser.command(intent, context, text);
       case 'listing': return this.listing(intent, context, text);
-      case 'cancel': return reply('已取消待确认操作。');
+      case 'cancel': {
+        const active = this.browser.series;
+        this.browser.series = null;
+        return reply(active ? '已停止连续截图。' : '已取消待确认操作。');
+      }
       case 'answer': return reply('DSH · ' + String(intent.text || help));
       case 'roots': return reply(this.state.roots.map((r, i) => (i + 1) + '. ' + basename(r.path)
         + (r.write ? '（允许新增）' : '')).join('\n') || '请先在电脑上添加文件夹。');
@@ -131,7 +141,8 @@ export class Assistant {
 
   async listing(intent, context, text) {
     const { roots, selection } = this.state;
-    let entries = selection;
+    let entries = selection.filter(Boolean);
+    let pages = 1;
     let title = '当前文件列表';
     let note = '最近一次查找或接收的文件';
     if (intent.root !== undefined || intent.folder || !entries.length) {
@@ -142,15 +153,16 @@ export class Assistant {
         ? '请选择授权文件夹，例如“文件夹截图 1”。\n' + roots.map((r, i) => (i + 1) + '. ' + basename(r.path)).join('\n')
         : '请先在电脑上添加文件夹，或回复“查找 关键词”查找收件箱文件。');
       requireThat(root.send, '请在电脑上为这个目录开启“允许发送”。');
-      const { matches, truncated } = await search([root], '', this.signal);
+      const { matches, truncated } = await search([root], '', this.signal, !intent.direct);
       requireThat(matches.length, '该目录下没有可列出的支持格式文件。');
       const page = intent.page ?? 1;
       const total = Math.ceil(matches.length / 10);
+      pages = total;
       requireThat(page >= 1 && page <= total, '页码无效，共 ' + total + ' 页。');
       entries = matches.slice((page - 1) * 10, page * 10);
       title = basename(root.path);
-      note = '含子目录 · 按修改时间排序 · ' + (truncated ? '已扫描部分目录 · ' : '') + '第 ' + page + ' / ' + total + ' 页';
-      if (page < total) note += '   下一页：文件夹截图 ' + (roots.indexOf(root) + 1) + ' ' + (page + 1);
+      note = (intent.direct ? '当前目录' : '含子目录') + ' · 按修改时间排序 · ' + (truncated ? '已扫描部分目录 · ' : '') + '第 ' + page + ' / ' + total + ' 页';
+      if (page < total) note += '   回复“下一页”继续';
     }
     const rows = [];
     for (const entry of entries) {
@@ -164,6 +176,8 @@ export class Assistant {
     const image = await this.preview({ listing: { title, note, rows } }, undefined, this.signal);
     await this.send(context, '文件列表.png', image, true);
     this.state.selection = entries;
+    if (!intent.direct) this.browser.clear();
+    return { pages };
   }
 
   ask(intent, reply) {
@@ -201,6 +215,7 @@ export class Assistant {
     const processing = Object.hasOwn(kinds, action);
     let indices = intent.indices ?? [intent.index ?? (this.state.selection.length === 1 ? 1 : undefined)];
     if (query || action === 'find') {
+      this.browser.clear();
       requireThat(typeof query === 'string' && query.trim() && query.length <= 150, '请说明要查找的文件名。');
       this.state.selection = [];
       const { matches, truncated } = await search([...this.state.roots, this.inbox], query, this.signal);

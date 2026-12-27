@@ -333,3 +333,139 @@ test('image delivery failures do not leak provider internals or look like captur
   assistant.api.file = async () => { throw Error('private cdn URL'); };
   await assert.rejects(send('目录截图 1'), /截图已生成，但微信未确认/);
 });
+
+function pageImage(page, window = 123) {
+  const first = 1 + (page - 1) * 2;
+  return { window, page, pages: 4, count: 10, first, last: first + 3, png: 'iVBORw0KGgo=',
+    names: Array.from({ length: 4 }, (_, i) => '样例' + (first + i) + '.pdf') };
+}
+
+test('real window is preferred, manual page boundaries, row selection, all remaining pages and stop', async t => {
+  const { assistant, send, state, roots, files, texts } = await fixture(t);
+  const root = roots[0];
+  const calls = [];
+  state.preferences.screen = true;
+  assistant.preview = () => assert.fail('unexpected fallback');
+  assistant.planner = () => assert.fail('unexpected model call');
+  assistant.browser.capture = async (path, id, page) => {
+    assert.equal(path, root.path);
+    calls.push([id, page]);
+    return pageImage(page);
+  };
+  await writeFile(join(root.path, '样例4.pdf'), '4');
+  await assert.rejects(send('文件夹截图 1'), /允许发送/);
+  assert.deepEqual(calls, []);
+  root.send = true;
+  await send('文件夹截图 1');
+  await assert.rejects(send('上一页'), /第一页/);
+  await send('下一页');
+  await assert.rejects(send('发送 1'), /核对/);
+  await send('发送 2');
+  assert.equal(files.at(-1).bytes.toString(), '4');
+  await send('上一页');
+  await send('全部截图');
+  assert.equal(assistant.browser.series, 'ctx');
+  await send('停止截图');
+  await assistant.browser.more();
+  assert.match(texts.at(-1), /已停止/);
+  assert.deepEqual(calls, [[0, 1], [123, 2], [123, 1], [123, 2]]);
+  await send('全部截图');
+  await assistant.browser.more();
+  assert.equal(assistant.browser.series, null);
+  assert.equal(assistant.browser.current.page, 4);
+  assert.match(texts.at(-1), /最后一页/);
+  await assert.rejects(send('下一页'), /最后一页/);
+  assert.equal(files.filter(f => f.image).length, 6);
+  await send('全部截图 1');
+  assert.deepEqual(calls.at(-1), [0, 1]);
+  assert.equal(assistant.browser.series, 'ctx');
+  await send('停止截图');
+});
+
+test('window navigation checks folder identity, rejects non-files and restores the parent page', async t => {
+  const { assistant, send, state, roots, files } = await fixture(t);
+  const root = roots[0];
+  root.send = state.preferences.screen = true;
+  const dir = join(root.path, '子文件夹');
+  await mkdir(dir);
+  await writeFile(join(dir, '图纸.pdf'), 'data');
+  assistant.browser.capture = async path => ({ ...pageImage(1), window: path === dir ? 777 : 123,
+    names: path === dir ? ['图纸.pdf', '', '', ''] : ['子文件夹', '..', '../图纸.pdf', '.private'] });
+  await send('文件夹截图 1');
+  await assert.rejects(send('返回上一级'), /授权目录/);
+  for (const i of [2, 3, 4]) await assert.rejects(send('打开第' + i + '个'), /核对/);
+  await send('打开第 1 个');
+  assert.equal(assistant.browser.current.path, dir);
+  await send('打开 1');
+  assert.equal(files.at(-1).bytes.toString(), 'data');
+  await send('返回上一级');
+  assert.equal(assistant.browser.current.path, root.path);
+  await send('查找 图纸');
+  await assert.rejects(send('下一页'), /请先/);
+});
+
+test('capture fails closed on gaps, changed windows, stale directory, failed delivery or revoked permission', async t => {
+  const { assistant, send, state, roots, files } = await fixture(t);
+  const root = roots[0];
+  root.send = state.preferences.screen = true;
+  assistant.browser.capture = async () => pageImage(1);
+  await send('文件夹截图 1');
+  for (const bad of [{ ...pageImage(2), first: 6, last: 9 }, pageImage(2, 456),
+    { ...pageImage(2), names: ['重排.pdf', '样例4.pdf', '样例5.pdf', '样例6.pdf'] }, { error: 'changed' },
+    { ...pageImage(2), png: 'bad' }, { ...pageImage(2), first: 1, last: 4 }]) {
+    assistant.browser.capture = async () => bad;
+    await assert.rejects(send('下一页'));
+    assert.equal(assistant.browser.current.page, 1);
+  }
+  assistant.browser.capture = async () => pageImage(2);
+  const file = assistant.api.file;
+  assistant.api.file = async () => { throw Error('failed'); };
+  await assert.rejects(send('全部截图'), /未确认/);
+  assert.equal(assistant.browser.series, null);
+  assistant.api.file = file;
+  root.send = false;
+  await assert.rejects(send('下一页'), /允许发送/);
+  root.send = true;
+  assistant.browser.capture = async () => {
+    await writeFile(join(root.path, '新增文件.txt'), 'new');
+    return pageImage(2);
+  };
+  await assert.rejects(send('下一页'), /变动/);
+  assert.equal(files.length, 1);
+});
+
+test('denied accessibility falls back to a clearly labelled, pageable local listing', async t => {
+  const { assistant, send, state, roots, files, texts } = await fixture(t);
+  const root = roots[0];
+  root.send = state.preferences.screen = true;
+  for (let i = 1; i <= 11; i++) await writeFile(join(root.path, i + '.txt'), 'x');
+  let n = 0;
+  assistant.browser.capture = async () => { n++; return { error: 'accessibility' }; };
+  assistant.preview = async options => {
+    assert.ok(options.listing && !options.screen);
+    return Buffer.from('list');
+  };
+  await send('文件夹截图 1');
+  await send('下一页');
+  await send('上一页');
+  assert.match(texts[0], /辅助功能.*列表图片/);
+  assert.equal(n, 1);
+  assert.equal(files.length, 3);
+});
+
+test('service schedules one remaining page at a time even during long polling', async t => {
+  const { state, dir, roots, assistant, files } = await fixture(t);
+  roots[0].send = state.preferences.screen = true;
+  await mkdir(dir);
+  await writeFile(join(dir, 'state.json'), JSON.stringify({ ...state, account: { ...account, bucket: 'test' }, events: [], seen: [] }));
+  let sent = false;
+  const transport = signal => ({ ...assistant.api, updates: async () => {
+    if (sent) return delay(15000, {}, { signal });
+    sent = true;
+    return { msgs: [message('文件夹截图 1'), { ...message('全部截图'), message_id: '02' }] };
+  } });
+  const bot = service({}, { dir, transport, capture: async (path, id, page) => pageImage(page) });
+  t.after(() => bot.close());
+  for (let i = 0; i < 100 && files.length < 4; i++) await delay(50);
+  assert.deepEqual(files.map(f => f.name), [1, 2, 3, 4].map(p => '文件夹截图_' + p + '.png'));
+});

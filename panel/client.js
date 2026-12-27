@@ -992,6 +992,7 @@ window.__ModuleLoader__.load({
     };
 
     function Wechat({ invoke, isOpen }) {
+      const [tested, setTested] = useState('');
       const [data, setData] = useState(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
@@ -1019,7 +1020,12 @@ window.__ModuleLoader__.load({
       async function act(op, args = {}) {
         serial.current++;
         setBusy(true); setError(''); setConfirm(false);
-        try { setData(await invoke({ action: 'wechat', op, ...args })); }
+        setTested('');
+        try {
+          const result = await invoke({ action: 'wechat', op, ...args });
+          setData(result);
+          if (op === 'test-folder') setTested(result.events[0]?.text);
+        }
         catch (reason) { setError(reason.message); }
         finally { setBusy(false); setPin(''); }
       }
@@ -1073,7 +1079,20 @@ window.__ModuleLoader__.load({
             h('h2', null, '功能与隐私'),
             h('div', { className: 'fc-targets' }, toggle(preferences, 'chat', 'DSH 自然语言'),
               toggle(preferences, 'inboxModel', '收件箱图纸识别'), toggle(preferences, 'screen', '电脑截屏')),
-            h('p', { className: 'fc-subtle' }, '自然语言会向 DeepSeek 发送消息和简短上下文。图纸识别会发送图块，可能覆盖整页。发送“列表截图”查看查找结果，或发送“文件夹截图 1”查看第一个目录，无需录屏权限。'),
+            h('p', { className: 'fc-subtle' }, '自然语言会向 DeepSeek 发送消息和简短上下文。图纸识别会发送图块，可能覆盖整页。“列表截图”生成查找结果图片，无需录屏权限。'),
+            h('p', { className: 'fc-subtle' }, '开启电脑截屏后，微信发送“文件夹截图 1”会打开第一个授权目录，截取文件列表区域。可回复“上一页”“下一页”“全部截图”或“停止截图”。'),
+            preferences.screen ? h('div', { className: 'fc-wx-row' },
+              h('p', { className: 'fc-subtle', role: 'status' }, tested || '用临时示例文件检查真实截图和翻页，不发送微信消息。'),
+              button('本机测试翻页', () => act('test-folder'), { disabled: busy })) : null,
+            preferences.screen && data.finderAccess !== null ? h('div', { className: 'fc-wx-row' },
+              h('div', null, h('strong', null, '访达窗口截图'),
+                h('p', { className: 'fc-subtle' }, data.finderAccess === true ? '已允许辅助功能，可控制翻页。'
+                  : data.finderAccess === false ? '请在系统设置 → 隐私与安全性 → 辅助功能中允许 DeepSeek Harness 控制翻页。'
+                  : '未检测到访达截图组件，请重新运行本机安装脚本。')),
+              h('div', { className: 'fc-actions' },
+                data.finderAccess === false ? button('申请辅助功能', () => act('request-access'), { disabled: busy }) : null,
+                button(data.finderReady ? '访达已连接' : '检测访达', () => act('request-finder'), { disabled: busy }),
+                button('重新检测权限', () => act('check-screen'), { disabled: busy }))) : null,
             preferences.screen ? h('div', { className: 'fc-wx-row' },
               h('p', { className: 'fc-subtle' }, '微信发送“电脑截图”后，按提示确认。截图可能包含其他窗口。'),
               data.screenAccess === 'allowed' ? h('strong', null, 'macOS 已允许截屏') : data.screenAccess ?
