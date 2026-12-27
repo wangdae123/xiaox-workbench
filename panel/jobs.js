@@ -45,10 +45,13 @@ function batchDir(kind, id) {
 }
 
 async function readJob(dir) {
-  const state = JSON.parse(await readFile(join(dir, 'job.json'), 'utf8'));
   const ticket = running.get(dir);
-  if (ticket && !ticket.started) return { ...state, status: ticket.status };
-  if (activeStatuses.has(state.status) && !ticket) {
+  const state = JSON.parse(await readFile(join(dir, 'job.json'), 'utf8'));
+  // A worker writes its final state before exiting. Only offer the next
+  // operation (e.g. exporting a preview) after the queue releases this batch.
+  if (ticket !== running.get(dir)) return readJob(dir);
+  if (ticket) return { ...state, status: ticket.status };
+  if (activeStatuses.has(state.status)) {
     return { ...state, status: state.status === 'exporting' ? 'preview' : 'failed', message: '上次运行中断，请重试或重新导入。' };
   }
   return state;
@@ -150,7 +153,7 @@ function queue(dir, state, operation, options, prepare, readVision, sourceDir) {
       if (prepare) await prepare();
       if (ticket.stopping) throw Error('插件已关闭，任务已停止。');
       await writeJob(dir, { ...state, status: workerStatus });
-      ticket.started = true;
+      ticket.status = workerStatus;
       await startWorker(dir, operation, options, readVision);
     } catch (error) {
       try {
