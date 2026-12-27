@@ -39,3 +39,5 @@ jobs:
           node tests/windows-smoke.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/wechat-smoke.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node tests/wechat-edit-smoke.mjs

@@ -1060,7 +1060,7 @@ window.__ModuleLoader__.load({
               button('验证', () => act('pin', { pin }), { primary: true, disabled: busy || pin.length < 4 })) : null,
             h('p', { className: 'fc-subtle' }, '请用本人微信扫描，勿分享二维码。')) : null,
           h('p', { className: 'fc-subtle' }, bound
-            ? '在微信回复“菜单”查看指令。电脑需保持唤醒并运行 DSH。自然语言消息和识别所需的图块会发送给 DeepSeek。'
+            ? '在微信回复“菜单”查看指令。电脑需保持唤醒并运行 DSH。自然语言消息、编辑所需的文档文字及识别所需的图块会发送给 DeepSeek。'
             : '扫码后仅接受绑定微信的私聊。可在手机上查找文件、接收截图、整理图纸和生成设备清单。'),
           tested && bound ? h('p', { className: 'fc-subtle', role: 'status' }, tested) : null,
           bound && !qr && (needScreen || needAccess) ? h('div', { className: 'fc-wx-row' },
@@ -1086,7 +1086,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'fc-wx-row' },
               h('div', null,
                 h('strong', null, '微信收件箱' + (Number.isInteger(data.inboxCount) ? ' · ' + data.inboxCount + ' 个文件' : '')),
-                h('p', { className: 'fc-subtle' }, '保存你发给 ClawBot 的附件副本。打开后可删除不再需要的文件。')),
+                h('p', { className: 'fc-subtle' }, '保存微信附件和文档修改版。打开后可删除不再需要的文件。')),
               button('打开收件箱', () => act('open-inbox'), { disabled: busy }))),
           h('section', { className: 'fc-card fc-body' }, h('h2', null, '最近活动'),
             data.events.slice(0, 10).map((item, i) => h('p', { key: i, className: 'fc-subtle' },

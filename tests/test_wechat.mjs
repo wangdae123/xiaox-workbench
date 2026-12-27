@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { mkdir, mkdtemp, link as hardlink, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Assistant } from '../panel/wechat/actions.js';
-import { interpret } from '../panel/wechat/intent.js';
+import { command, interpret } from '../panel/wechat/intent.js';
 import { link, limit, bounded } from '../panel/wechat/ilink.js';
 import { authorize, locate, readChosen, search, supported } from '../panel/wechat/files.js';
 import { accepts, service } from '../panel/wechat/service.js';
@@ -142,6 +142,27 @@ test('screen requires explicit local option, one-time confirmation and can be ca
   await send('电脑截屏');
   await send('确认 ' + texts.at(-1).match(/确认 (\d{6})/u)[1]);
   assert.equal(files.length, 1);
+});
+
+test('edit instructions distinguish file selection, page and cell numbers from modification requests', async t => {
+  assert.deepEqual(command('修改 2 把第1页的春江小学改为中学'), { action: 'edit', index: 2, instruction: '把第1页的春江小学改为中学' });
+  assert.equal(command('请帮我把第1页的春江小学改成春江中学').index, undefined);
+  assert.equal(command('继续修改 把B2改成8').instruction, '把B2改成8');
+  assert.equal(command('润色 1').instruction, '润色');
+  assert.equal(command('修改文件可以吗').action, 'answer');
+  assert.equal(command('文件夹截图 1').action, 'folder');
+  const { assistant, send, state, roots } = await fixture(t);
+  await writeFile(join(roots[0].path, '原件.docx'), 'unused');
+  state.selection = [await locate(roots[0], '原件.docx')];
+  assistant.planner = async () => ({ action: 'edit', instruction: 'rewrite', index: 1 });
+  await assert.rejects(send('这个文件有几页'), /请说明/);
+  state.selection.push(state.selection[0]);
+  await assert.rejects(send('请帮我把第1页的校名改成春江小学'), /编号/);
+  roots[0].model = false;
+  await assert.rejects(send('修改 1 更新日期'), /授权/);
+  roots[0].model = true;
+  await writeFile(join(roots[0].path, '原件.docx'), 'updated source');
+  await assert.rejects(send('修改 1 更新日期'), /变动/);
 });
 
 test('DSH interprets natural language without granting any agent tools or screen access', async () => {

@@ -4,6 +4,7 @@ import * as jobs from '../jobs.js';
 import { createDrawingVision, createLookupVision } from '../drawing-vision.js';
 import { command, help, interpret } from './intent.js';
 import { addFile, locate, readChosen, readSafe, render, search, stageChosen, supported } from './files.js';
+import { editDocument } from './document.js';
 import { FolderBrowser } from './folder.js';
 import { Notice } from './ilink.js';
 
@@ -93,7 +94,7 @@ export class Assistant {
         this.log('已收取 · ' + name);
       }
       this.state.selection = entries;
-      if (!text) return this.text(context, '已保存至微信收件箱。\n' + this.list() + '\n回复“整理图纸 1”或“设备清单 1”。');
+      if (!text) return this.text(context, '已保存至微信收件箱。\n' + this.list() + '\n回复“修改 1 具体要求”可用 DeepSeek 编辑 DOCX、XLSX 或文字版 PDF，另存并发回。也可回复“整理图纸 1”或“设备清单 1”。');
     }
     requireThat(text && text.length <= 3000, '请发送文字或可处理的文件。');
     const local = this.pending && /^\d{6}$/u.test(text) ? { action: 'confirm', pin: text } : command(text);
@@ -110,6 +111,7 @@ export class Assistant {
     const reply = msg => this.text(context, msg);
     switch (intent.action) {
       case 'help': return reply(help);
+      case 'edit': return editDocument(this, local ?? {}, text, context);
       case 'chooseScreenshot': return reply('要截哪一项？请回复“电脑截图”“列表截图”或“文件夹截图 1”。要看第 1 份 PDF 或图片，请回复“截图 1”。');
       case 'folder': case 'turn': case 'allPages': case 'enter': case 'parent':
         return this.browser.command(intent, context, text);
