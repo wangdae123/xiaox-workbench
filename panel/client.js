@@ -1031,6 +1031,8 @@ window.__ModuleLoader__.load({
       if (!data) return h('div', { role: 'status', className: 'fc-card fc-empty' }, error || '正在读取连接状态…',
         error ? button('重试', () => act('status'), { disabled: busy }) : null);
       const { status, qr, bound, roots } = data;
+      const needScreen = !!data.screenAccess && data.screenAccess !== 'allowed';
+      const needAccess = data.finderAccess === false || data.finderAccess === 'unknown';
       const reconnect = ['expired', 'error', 'mismatch'].includes(status);
       return h('div', { className: 'fc-wechat' },
         error ? h('p', { role: 'alert', className: 'fc-error' }, error) : null,
@@ -1040,6 +1042,8 @@ window.__ModuleLoader__.load({
               h('p', { role: 'status', className: 'fc-wx-state', 'data-on': status === 'online' }, wechatStatus[status])),
             h('div', { className: 'fc-actions' },
               (!bound || reconnect) && !qr ? button(reconnect ? '重新扫码' : '连接微信', () => act('connect'), { primary: true, disabled: busy }) : null,
+              bound && !qr && !reconnect && !needScreen && !needAccess
+                ? button('本机测试翻页', () => act('test-folder'), { disabled: busy, title: '仅用临时示例文件测试截图和翻页，不发送到微信' }) : null,
               bound && !qr && !reconnect ? button(status === 'paused' ? '恢复服务' : '暂停服务',
                 () => act(status === 'paused' ? 'resume' : 'pause'), { disabled: busy, primary: status === 'paused' }) : null,
               bound ? button('解除绑定', () => setConfirm(true), { disabled: busy })
@@ -1056,8 +1060,21 @@ window.__ModuleLoader__.load({
               button('验证', () => act('pin', { pin }), { primary: true, disabled: busy || pin.length < 4 })) : null,
             h('p', { className: 'fc-subtle' }, '请用本人微信扫描，勿分享二维码。')) : null,
           h('p', { className: 'fc-subtle' }, bound
-            ? '在微信 ClawBot 回复“菜单”查看指令。电脑需保持唤醒且 DSH 正在运行。暂停后已提交的本机批次继续运行。'
-            : '扫码后仅接受绑定微信的私聊。可在手机上查找文件、接收截图、整理图纸和生成设备清单。')),
+            ? '在微信回复“菜单”查看指令。电脑需保持唤醒并运行 DSH。自然语言消息和识别所需的图块会发送给 DeepSeek。'
+            : '扫码后仅接受绑定微信的私聊。可在手机上查找文件、接收截图、整理图纸和生成设备清单。'),
+          tested && bound ? h('p', { className: 'fc-subtle', role: 'status' }, tested) : null,
+          bound && !qr && (needScreen || needAccess) ? h('div', { className: 'fc-wx-row' },
+            h('div', { className: 'fc-warn', role: 'status' },
+              needScreen ? h('p', null, data.screenAccess === 'denied'
+                ? '截屏需要系统授权。请在系统设置 → 隐私与安全性 → 屏幕与系统录音中允许 DeepSeek Harness，随后完全退出并重开。'
+                : '未能检测系统截屏权限，请检查本机 Python 环境。') : null,
+              needAccess ? h('p', null, data.finderAccess === false
+                ? '访达翻页需要在系统设置 → 隐私与安全性 → 辅助功能中允许 DeepSeek Harness。'
+                : '未检测到访达截图组件，请重新运行本机安装脚本。') : null),
+            h('div', { className: 'fc-actions' },
+              needScreen ? button('申请截屏权限', () => act('request-screen'), { disabled: busy }) : null,
+              data.finderAccess === false ? button('申请辅助功能', () => act('request-access'), { disabled: busy }) : null,
+              button('重新检测权限', () => act('check-screen'), { disabled: busy }))) : null),
         bound && !qr ? h(React.Fragment, null,
           h('section', { className: 'fc-card fc-body' },
             h('div', { className: 'fc-section-head' }, h('h2', null, '授权文件夹 · ' + roots.length),
@@ -1066,33 +1083,11 @@ window.__ModuleLoader__.load({
             roots.map((root, i) => h('div', { key: root.id, className: 'fc-wx-row' },
               h('strong', null, (i + 1) + ' · ' + root.path),
               button('移除', () => act('remove', { id: root.id }), { disabled: busy }))),
-            h('p', { className: 'fc-subtle' }, '微信收件箱 · ' + data.inbox)),
-          h('section', { className: 'fc-card fc-body' },
-            h('h2', null, '功能与隐私'),
-            h('p', { className: 'fc-subtle' }, '自然语言和图纸识别已启用。DeepSeek 会接收自然语言消息和简短上下文，识别图纸时会接收图块，可能覆盖整页。'),
-            h('p', { className: 'fc-subtle' }, '微信发送“文件夹截图 1”会打开第一个授权目录，截取文件列表区域。可回复“上一页”“下一页”“全部截图”或“停止截图”。'),
             h('div', { className: 'fc-wx-row' },
-              h('p', { className: 'fc-subtle', role: 'status' }, tested || '用临时示例文件检查真实截图和翻页，不发送微信消息。'),
-              button('本机测试翻页', () => act('test-folder'), { disabled: busy })),
-            data.finderAccess !== null ? h('div', { className: 'fc-wx-row' },
-              h('div', null, h('strong', null, '访达窗口截图'),
-                h('p', { className: 'fc-subtle' }, data.finderAccess === true ? '已允许辅助功能，可控制翻页。'
-                  : data.finderAccess === false ? '请在系统设置 → 隐私与安全性 → 辅助功能中允许 DeepSeek Harness 控制翻页。'
-                  : '未检测到访达截图组件，请重新运行本机安装脚本。')),
-              h('div', { className: 'fc-actions' },
-                data.finderAccess === false ? button('申请辅助功能', () => act('request-access'), { disabled: busy }) : null,
-                button(data.finderReady ? '访达已连接' : '检测访达', () => act('request-finder'), { disabled: busy }),
-                button('重新检测权限', () => act('check-screen'), { disabled: busy }))) : null,
-            h('div', { className: 'fc-wx-row' },
-              h('p', { className: 'fc-subtle' }, '微信发送“电脑截图”后，按提示确认。截图可能包含其他窗口。'),
-              data.screenAccess === 'allowed' ? h('strong', null, 'macOS 已允许截屏') : data.screenAccess ?
-                h(React.Fragment, null,
-                  h('p', { className: 'fc-warn', role: 'status' }, data.screenAccess === 'denied'
-                    ? 'macOS 尚未允许截屏。请在系统设置 → 隐私与安全性 → 屏幕与系统录音中允许 DeepSeek Harness，随后完全退出并重开。'
-                    : '未能检测系统截屏权限，请检查本机 Python 环境。'),
-                  h('div', { className: 'fc-actions' },
-                    button('申请截屏权限', () => act('request-screen'), { primary: true, disabled: busy }),
-                    button('重新检测', () => act('check-screen'), { disabled: busy }))) : null)),
+              h('div', null,
+                h('strong', null, '微信收件箱' + (Number.isInteger(data.inboxCount) ? ' · ' + data.inboxCount + ' 个文件' : '')),
+                h('p', { className: 'fc-subtle' }, '保存你发给 ClawBot 的附件副本。打开后可删除不再需要的文件。')),
+              button('打开收件箱', () => act('open-inbox'), { disabled: busy }))),
           h('section', { className: 'fc-card fc-body' }, h('h2', null, '最近活动'),
             data.events.slice(0, 10).map((item, i) => h('p', { key: i, className: 'fc-subtle' },
               dateTime.format(new Date(item.time)) + '　' + item.text)))) : null);

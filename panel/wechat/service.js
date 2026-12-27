@@ -1,9 +1,9 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, writeFile, realpath } from 'node:fs/promises';
+import { mkdir, readFile, readdir, rename, writeFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { workspace } from '../jobs.js';
+import { openDirectory, workspace } from '../jobs.js';
 import { finderPermission, testFolderWindow } from './folder.js';
 import { Assistant } from './actions.js';
 import { link, Notice } from './ilink.js';
@@ -38,12 +38,11 @@ export function accepts(account, message) {
 }
 
 export function service(ctx, { dir = storage, transport = link, picker = chooseDirectory, preview = render,
-  guard = () => {}, active = () => {}, backend, capture } = {}) {
+  guard = () => {}, active = () => {}, backend, capture, openFolder = openDirectory } = {}) {
   let state = initial();
   let status = 'offline';
   let screenAccess = null;
   let finderAccess = null;
-  let finderReady = false;
   let qr = '';
   let controller;
   let pin;
@@ -80,6 +79,29 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       throw new Notice('无法保存微信设置，已停止服务。请检查本机存储权限。');
     }
   }
+  // Resolve only the local binding's inbox. Never use a path from the client or WeChat.
+  function inboxPath() {
+    const bucket = state.account?.bucket;
+    if (typeof bucket !== 'string' || !/^[a-zA-Z0-9_-]+$/u.test(bucket)) throw new Notice('收件箱位置无效。');
+    return join(dir, bucket, '微信收件箱');
+  }
+  async function ensureInbox(path) {
+    for (const folder of [dirname(path), path]) {
+      await mkdir(folder, { mode: 0o700, recursive: true });
+      if (await realpath(folder) !== folder) throw new Notice('收件箱位置已变动。');
+    }
+  }
+  async function inboxCount() {
+    if (!state.account) return null;
+    try {
+      const path = inboxPath();
+      if (await realpath(path) !== path) return null;
+      const files = await readdir(path, { withFileTypes: true });
+      return files.filter(file => file.isFile() && !file.name.startsWith('.')).length;
+    } catch (error) {
+      return error.code === 'ENOENT' ? 0 : null;
+    }
+  }
   function start() {
     if (closed || failed || !state.account || state.paused) return;
     stop('online');
@@ -87,7 +109,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
     const { signal } = controller;
     const api = transport(signal);
     const inbox = { id: 'inbox', write: true, send: true, model: state.preferences.inboxModel,
-      path: join(dir, state.account.bucket, '微信收件箱') };
+      path: inboxPath() };
     const assistant = new Assistant({ ctx, state, inbox, signal, api, save, log, backend, preview, capture });
     async function run(fn) {
       await serialize(async () => {
@@ -167,8 +189,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       }
     }
     (async () => {
-      await mkdir(inbox.path, { mode: 0o700, recursive: true });
-      if (await realpath(inbox.path) !== inbox.path) throw Error('Unsafe inbox');
+      await ensureInbox(inbox.path);
       signal.throwIfAborted();
       await Promise.all([poll(), watch(), pages()]);
     })().catch(() => { if (!signal.aborted) stop('error'); });
@@ -234,9 +255,9 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
   });
 
   const ready = chain;
-  function snapshot() {
-    return { status, qr, screenAccess, finderAccess, finderReady, bound: !!state.account, roots: state.roots, preferences: state.preferences, events: state.events,
-      inbox: state.account ? join(dir, state.account.bucket, '微信收件箱') : '' };
+  async function snapshot() {
+    return { status, qr, screenAccess, finderAccess, bound: !!state.account, roots: state.roots, preferences: state.preferences, events: state.events,
+      inboxCount: await inboxCount() };
   }
   async function change(args) {
     if (failed || closed) throw new Notice('微信服务不可用，请检查配置并重启 DSH。');
@@ -271,17 +292,22 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       return;
     }
     if (!state.account) throw new Notice('请先扫码绑定微信。');
-    if (args.op === 'test-folder') {
-      log(await testFolderWindow());
-      if (process.platform === 'darwin') finderReady = true;
+    if (args.op === 'open-inbox') {
+      const path = inboxPath();
+      try {
+        await ensureInbox(path);
+        await openFolder(path);
+      } catch { throw new Notice('无法打开微信收件箱，请检查本机文件夹权限。'); }
       return;
     }
-    if (args.op === 'request-access' || args.op === 'request-finder') {
+    if (args.op === 'test-folder') {
+      log(await testFolderWindow());
+      return;
+    }
+    if (args.op === 'request-access') {
       if (process.platform !== 'darwin') throw new Notice('访达仅适用于 Mac。');
-      const request = args.op === 'request-access';
-      const result = await finderPermission(request ? 'access' : 'finder');
-      if (request) finderAccess = result.access ?? 'unknown';
-      else finderReady = !!result.finder;
+      const result = await finderPermission('access');
+      finderAccess = result.access ?? 'unknown';
       if (result.error) throw new Notice(result.error === 'accessibility'
         ? '请先在系统设置 → 隐私与安全性 → 辅助功能中允许 DeepSeek Harness。'
         : '无法检测访达，请检查本机截图组件和系统授权。');

@@ -525,6 +525,11 @@ export async function exportJob({ id, systems }) {
   return { ...state, status: 'exporting' };
 }
 
+export async function openDirectory(path) {
+  if (await realpath(path) !== path || !(await stat(path)).isDirectory()) throw Error('文件夹不可用。');
+  await desktopAction('open', [path]);
+}
+
 export async function openArtifact({ kind, id, artifact }) {
   const dir = batchDir(kind, id);
   if (artifact === undefined) await readJob(dir);

@@ -251,6 +251,39 @@ test('upgrade enables all features on selected folders without resuming or dropp
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')).tasks, []);
 });
 
+test('inbox reports visible files and opens only the bound folder without deleting anything', async t => {
+  const { state, dir, temp } = await fixture(t);
+  await mkdir(dir);
+  const path = join(dir, 'sample', '微信收件箱');
+  await writeFile(join(dir, 'state.json'), JSON.stringify({
+    ...state, account: { ...account, bucket: 'sample' }, events: [], paused: true,
+  }));
+  const opened = [];
+  const bot = service({}, { dir, openFolder: async target => opened.push(target) });
+  t.after(() => bot.close());
+  const initial = await bot.command({ op: 'open-inbox', path: temp });
+  assert.equal(initial.inboxCount, 0);
+  assert.equal(initial.status, 'paused');
+  assert.deepEqual(opened, [path]);
+  await writeFile(join(path, 'sample.pdf'), 'local copy');
+  await writeFile(join(path, '.DS_Store'), 'metadata');
+  await mkdir(join(path, 'subfolder'));
+  const next = await bot.command({ op: 'open-inbox' });
+  assert.equal(next.inboxCount, 1);
+  assert.ok(!JSON.stringify(next).includes('sample.pdf'));
+  assert.equal(await readFile(join(path, 'sample.pdf'), 'utf8'), 'local copy');
+  await rm(join(path, 'sample.pdf'));
+  assert.equal((await bot.command({ op: 'status' })).inboxCount, 0);
+  if (process.platform !== 'win32') {
+    await rm(path, { recursive: true });
+    await symlink(temp, path);
+    await assert.rejects(bot.command({ op: 'open-inbox' }), /无法打开/);
+    assert.equal(opened.length, 2);
+  }
+  await bot.command({ op: 'unbind' });
+  await assert.rejects(bot.command({ op: 'open-inbox' }), /绑定/);
+});
+
 test('long jobs post one halfway update and suppress repeat delivery after completion', async t => {
   const { assistant, state, roots, texts, send } = await fixture(t);
   roots[0].send = true;
