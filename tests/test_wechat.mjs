@@ -1,13 +1,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { mkdir, mkdtemp, link as hardlink, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, link as hardlink, readFile, readdir, realpath, rm, stat, symlink, truncate, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import { Assistant } from '../panel/wechat/actions.js';
 import { command, interpret } from '../panel/wechat/intent.js';
 import { link, limit, bounded } from '../panel/wechat/ilink.js';
-import { authorize, locate, readChosen, search, supported } from '../panel/wechat/files.js';
+import { addFile, authorize, locate, readChosen, search, supported, withChosen } from '../panel/wechat/files.js';
 import { accepts, service } from '../panel/wechat/service.js';
 
 const account = { owner: 'me', bot: 'bot', token: 'private-token' };
@@ -72,9 +74,9 @@ test('iLink wire format, 64-bit ids, encrypted uploads and safe download URLs', 
     assert.equal(msg.context_token, 'ctx');
     assert.equal(msg.to_user_id, 'me');
     assert.equal(msg.item_list[0].type, image ? 2 : 4);
-    assert.deepEqual(await api.download(msg.item_list[0]), bytes);
+    assert.deepEqual(await bounded(api.download(msg.item_list[0])), bytes);
   }
-  await assert.rejects(api.download({ type: 2, image_item: { media: { full_url: 'https://localhost/path' } } }), /地址/);
+  await assert.rejects(bounded(api.download({ type: 2, image_item: { media: { full_url: 'https://localhost/path' } } })), /地址/);
   await assert.rejects(api.updates({ ...account, baseurl: 'https://weixin.qq.com.evil.invalid' }, ''), /地址/);
   await assert.rejects(bounded([Buffer.alloc(8), Buffer.alloc(4)], 10), /限制/);
   await assert.rejects(api.file(account, 'ctx', 'big.pdf', { length: limit + 1 }), /限制/);
@@ -552,4 +554,110 @@ test('service schedules one remaining page at a time even during long polling', 
   t.after(() => bot.close());
   for (let i = 0; i < 100 && files.length < 4; i++) await delay(50);
   assert.deepEqual(files.map(f => f.name), [1, 2, 3, 4].map(p => '文件夹截图_' + p + '.png'));
+});
+
+test('large drawing transfer streams both ways, checks sizes and stages for processing', async t => {
+  const { assistant, roots, inbox, state, temp, send } = await fixture(t);
+  const name = '测试项目.zip';
+  const source = join(roots[0].path, name);
+  const full = process.env.XIAOX_TEST_GIB === '1';
+  const size = full ? limit : 33 * 1024 ** 2 + 3;
+  assert.equal(limit, 1073741824);
+  await writeFile(source, 'test fixture');
+  await truncate(source, size);
+  const entry = await locate(roots[0], name);
+  let ticket, content, sent, staged;
+  const encryptedSize = size + 16 - size % 16;
+  const api = link(signal, async (url, options) => {
+    if (url instanceof URL) {
+      if (url.pathname.endsWith('/upload')) {
+        assert.equal(options.duplex, 'half');
+        assert.equal(options.headers['Content-Length'], String(encryptedSize));
+        assert.ok(!Buffer.isBuffer(options.body));
+        let wire = 0;
+        const incoming = (async function* () {
+          for await (const chunk of options.body) {
+            assert.ok(chunk.length <= 256 * 1024);
+            wire += chunk.length;
+            // Include a split inside an AES block.
+            if (wire === chunk.length) {
+              yield chunk.subarray(0, 7);
+              yield chunk.subarray(7);
+            } else yield chunk;
+          }
+        })();
+        content = new Response(incoming, { headers: { 'content-length': String(encryptedSize) } });
+        await assistant.handle({ ...message(''), item_list: [{ type: 4, file_item: { file_name: name, len: String(size),
+          media: { aes_key: Buffer.from(ticket.aeskey).toString('base64'), encrypt_query_param: 'test' } } }] });
+        assert.equal(wire, encryptedSize);
+        return new Response(null, { headers: { 'x-encrypted-param': 'reply' } });
+      }
+      return content;
+    }
+    const data = JSON.parse(options.body);
+    if (url.endsWith('getuploadurl')) {
+      ticket = data;
+      assert.equal(ticket.rawsize, size);
+      assert.equal(ticket.filesize, encryptedSize);
+      return Response.json({ upload_param: 'upload' });
+    }
+    if (data.msg.item_list[0].type === 4) sent = data.msg.item_list[0];
+    return Response.json({ ret: 0 });
+  });
+  assistant.api = api;
+  inbox.model = true;
+  state.selection = [entry];
+  await send('发送 1');
+  assert.equal(sent.file_item.len, String(size));
+  const received = state.selection[0];
+  assert.equal(received.root, inbox.id);
+  assert.equal(received.size, size);
+  assistant.backend = { createJob: async (args, options) => {
+    staged = join(temp, 'staged.zip');
+    await options.stageInput(args.files[0], staged);
+    return { id: 'synthetic', kind: args.kind, project: '测试', status: 'running' };
+  } };
+  await send('整理图纸 1');
+  assert.equal((await stat(staged)).size, size);
+  const digest = createHash('md5');
+  for await (const data of createReadStream(staged)) digest.update(data);
+  assert.equal(digest.digest('hex'), ticket.rawfilemd5);
+  if (full) t.diagnostic('Peak RSS ' + Math.ceil(process.resourceUsage().maxRSS / 1024) + ' MiB');
+});
+
+test('oversize, changed and interrupted transfers do not publish partial files', async t => {
+  const { roots, inbox } = await fixture(t);
+  const media = { encrypt_query_param: 'test', aes_key: Buffer.alloc(16).toString('base64') };
+  const name = '大图纸.pdf';
+  const item = { type: 4, file_item: { media, file_name: name, len: String(limit + 1) } };
+  let requests = 0;
+  const api = link(signal, async () => {
+    requests++;
+    return new Response(null, { headers: { 'content-length': String(limit + 17) } });
+  });
+  const receive = async () => addFile(inbox, name, api.download(item), signal);
+  await assert.rejects(receive(), /1 GiB/);
+  assert.equal(requests, 0);
+  delete item.file_item.len;
+  await assert.rejects(receive(), /1 GiB/);
+  assert.equal(requests, 1);
+  async function* broken() {
+    yield Buffer.alloc(1234);
+    throw Error('interrupted');
+  }
+  await assert.rejects(addFile(inbox, name, broken(), signal), /interrupted/);
+  const controller = new AbortController();
+  async function* stopped() {
+    yield Buffer.alloc(100);
+    controller.abort();
+    yield Buffer.alloc(100);
+  }
+  await assert.rejects(addFile(inbox, name, stopped(), controller.signal));
+  assert.deepEqual(await readdir(inbox.path), []);
+  const file = join(roots[0].path, name);
+  await writeFile(file, Buffer.alloc(2 * 1024 ** 2));
+  const entry = await locate(roots[0], name);
+  await assert.rejects(withChosen(roots[0], entry, signal, async body => {
+    for await (const _ of body.read()) await truncate(file, 0);
+  }), /变动/);
 });

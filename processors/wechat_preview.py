@@ -63,7 +63,11 @@ def listing_image(listing):
 
 def preview(data, options):
     outline = options.get("outline")
-    if data.startswith(b"%PDF-") or options.get("pdf"):
+    if isinstance(data, bytes):
+        data = io.BytesIO(data)
+    is_pdf = data.read(5) == b"%PDF-"
+    data.seek(0)
+    if is_pdf or options.get("pdf"):
         import pypdfium2 as pdfium
         with pdfium.PdfDocument(data) as document:
             number = options.get("page", 1)
@@ -76,7 +80,7 @@ def preview(data, options):
                 raise ValueError("尺寸无效")
             image = page.render(scale=scale).to_pil().convert("RGB")
     else:
-        with Image.open(io.BytesIO(data), formats=["PNG", "JPEG", "WEBP"]) as source:
+        with Image.open(data, formats=["PNG", "JPEG", "WEBP"]) as source:
             if source.width * source.height > 30_000_000:
                 raise ValueError("图片过大")
             image = ImageOps.exif_transpose(source).convert("RGB")
@@ -123,5 +127,12 @@ if __name__ == "__main__":
             image = ImageGrab.grab().convert("RGB")
         image.thumbnail((2400, 2400))
     else:
-        image = preview(sys.stdin.buffer.read(), options)
+        import shutil
+        import tempfile
+        # PDFium seeks to individual pages. Spill large files to disk instead
+        # of materializing a second copy of the entire input in Python.
+        with tempfile.SpooledTemporaryFile(max_size=1024**2) as source:
+            shutil.copyfileobj(sys.stdin.buffer, source, length=256 * 1024)
+            source.seek(0)
+            image = preview(source, options)
     image.save(sys.stdout.buffer, "PNG")

@@ -1,13 +1,13 @@
 import { spawn, execFile } from 'node:child_process';
 import { constants, createWriteStream } from 'node:fs';
-import { lstat, open, realpath, opendir } from 'node:fs/promises';
+import { copyFile, link, lstat, open, realpath, opendir, unlink } from 'node:fs/promises';
 import { basename, extname, isAbsolute, join, parse, relative, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { homedir } from 'node:os';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { runtime, workspace } from '../jobs.js';
-import { Notice, bounded, limit } from './ilink.js';
+import { Notice, bounded, documentLimit, limit } from './ilink.js';
 
 const exec = promisify(execFile);
 const previewScript = join(workspace, 'processors/wechat_preview.py');
@@ -37,7 +37,7 @@ export async function chooseDirectory() {
 export function render(options, bytes = Buffer.alloc(0), signal) {
   return new Promise((resolve, reject) => {
     const child = spawn(runtime, ['-B', previewScript], {
-      windowsHide: true, timeout: 45000, signal, stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true, timeout: Buffer.isBuffer(bytes) ? 45000 : 180000, signal, stdio: ['pipe', 'pipe', 'ignore'],
     });
     function failed(code) {
       let message = '无法生成文件截图，请检查页码和格式。';
@@ -54,7 +54,11 @@ export function render(options, bytes = Buffer.alloc(0), signal) {
     child.stdout.on('data', chunk => chunks.push(chunk));
     child.once('close', code => code === 0 && chunks.length ? resolve(Buffer.concat(chunks)) : failed(code));
     child.stdin.write(JSON.stringify(options) + '\n');
-    child.stdin.end(bytes);
+    if (Buffer.isBuffer(bytes)) child.stdin.end(bytes);
+    else pipeline(bytes.read(), child.stdin, { signal }).catch(error => {
+      child.kill();
+      reject(error instanceof Notice ? error : new Notice('读取大文件失败，请检查磁盘空间和原件。'));
+    });
   });
 }
 
@@ -113,9 +117,41 @@ async function useFile(path, version, processFile) {
   } finally { await handle.close(); }
 }
 
+// Keep the descriptor open through hashing and upload. Rewind for each
+// pass and refuse a truncated, replaced or changed file before completing.
+export function withTransfer(path, version, signal, consume) {
+  return useFile(path, version, async (handle, size) => {
+    signal.throwIfAborted();
+    if (!size || size > limit) throw new Notice('单个文件必须非空且不超过 1 GiB。');
+    const initial = await handle.stat({ bigint: true });
+    async function* read() {
+      let position = 0;
+      while (position < size) {
+        signal.throwIfAborted();
+        const chunk = Buffer.allocUnsafe(Math.min(256 * 1024, size - position));
+        const { bytesRead } = await handle.read(chunk, 0, chunk.length, position);
+        if (!bytesRead) throw denied();
+        position += bytesRead;
+        yield chunk.subarray(0, bytesRead);
+      }
+      const current = await lstat(path, { bigint: true });
+      if (current.nlink !== 1n || current.dev !== initial.dev || current.ino !== initial.ino ||
+          current.size !== initial.size || current.mtimeNs !== initial.mtimeNs || await realpath(path) !== path)
+        throw denied();
+    }
+    return consume(size <= 1024 ** 2 ? await bounded(read()) : { length: size, read });
+  });
+}
+
+export async function withChosen(root, entry, signal, consume) {
+  if (root.id !== entry.root || (await locate(root, entry.name)).version !== entry.version) throw denied();
+  return withTransfer(join(root.path, entry.name), entry.version, signal, consume);
+}
+
+// DeepSeek document editing uses a separate in-memory Office/PDF worker.
 export function readSafe(path, version) {
   return useFile(path, version, (handle, size) => {
-    if (size > limit) throw new Notice('文件超过 32 MiB，请在电脑上处理或选取单个小文件。');
+    if (size > documentLimit) throw new Notice('正文编辑限 32 MiB。大图纸可直接回复“整理图纸 1”或“极速整理 1”。');
     return bounded(handle.createReadStream({ autoClose: false }));
   });
 }
@@ -124,7 +160,7 @@ export function readSafe(path, version) {
 export async function stageChosen(root, entry, destination) {
   if (root.id !== entry.root || (await locate(root, entry.name)).version !== entry.version) throw denied();
   await useFile(join(root.path, entry.name), entry.version, async (handle, size) => {
-    if (!size || size > 1024 ** 3) throw new Notice('单份本机资料不可超过 1 GiB。');
+    if (!size || size > limit) throw new Notice('单份本机资料不可超过 1 GiB。');
     await pipeline(handle.createReadStream({ autoClose: false, end: size - 1 }),
       createWriteStream(destination, { flags: 'wx', mode: 0o600 }));
     if ((await locate(root, entry.name)).version !== entry.version) throw denied();
@@ -136,19 +172,47 @@ export async function readChosen(root, entry) {
   return readSafe(join(root.path, entry.name), entry.version);
 }
 
-export async function addFile(root, name, bytes, signal) {
-  if (!root.write || !supported(name) || !bytes.length || bytes.length > limit) throw denied();
+export async function addFile(root, name, source, signal) {
+  if (!root.write || !supported(name)) throw denied();
   await checkRoot(root);
   signal.throwIfAborted();
   const path = join(root.path, name);
-  const file = await open(path, 'wx', 0o600).catch(error => {
-    if (error.code === 'EEXIST') throw new Notice('已有同名文件，未覆盖。');
-    throw error;
-  });
+  const temp = join(root.path, '.' + randomUUID() + '.part');
+  const chunks = Buffer.isBuffer(source) ? [source] : source;
+  async function* checked() {
+    let size = 0;
+    for await (const chunk of chunks) {
+      signal.throwIfAborted();
+      size += chunk.length;
+      if (size > limit) throw new Notice('单个附件超过小 X 的 1 GiB 限制。');
+      yield chunk;
+    }
+    if (!size) throw new Notice('不能保存空文件。');
+  }
+  // Keep partial downloads out of searches. An exclusive hard link publishes
+  // only the verified complete file and cannot overwrite an existing name.
+  const file = await open(temp, 'wx', 0o600);
   try {
-    if (await realpath(path) !== path) throw denied();
-    await file.writeFile(bytes, { signal });
-  } finally { await file.close(); }
+    try {
+      if (await realpath(temp) !== temp) throw denied();
+      await file.writeFile(checked(), { signal });
+    } finally { await file.close(); }
+    signal.throwIfAborted();
+    await checkRoot(root);
+    try {
+      await link(temp, path);
+    } catch (error) {
+      // Some removable drives do not support hard links.
+      if (!['EPERM', 'ENOTSUP', 'ENOSYS', 'EXDEV'].includes(error.code)) throw error;
+      await copyFile(temp, path, constants.COPYFILE_EXCL);
+    }
+  } catch (error) {
+    if (error.code === 'EEXIST') throw new Notice('已有同名文件，未覆盖。');
+    if (error.code === 'ENOSPC') throw new Notice('本机磁盘空间不足，未能保存附件。');
+    throw error;
+  } finally {
+    await unlink(temp);
+  }
   return locate(root, name);
 }
 

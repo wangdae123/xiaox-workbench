@@ -3,10 +3,10 @@ import { randomInt, randomUUID } from 'node:crypto';
 import * as jobs from '../jobs.js';
 import { createDrawingVision, createLookupVision } from '../drawing-vision.js';
 import { command, help, interpret } from './intent.js';
-import { addFile, locate, readChosen, readSafe, render, search, stageChosen, supported } from './files.js';
+import { addFile, locate, render, search, stageChosen, supported, withChosen, withTransfer } from './files.js';
 import { editDocument } from './document.js';
 import { FolderBrowser } from './folder.js';
-import { Notice } from './ilink.js';
+import { Notice, documentLimit, limit } from './ilink.js';
 
 const titles = { drawings: '图纸整理', lookup: '图纸查找', equipment: '设备清单' };
 const phases = { copying: '导入中', running: '处理中', exporting: '导出中', preview: '等待确认',
@@ -89,12 +89,21 @@ export class Assistant {
       for (const item of files) {
         const name = item.type === 2 ? '微信图片.jpg' : item.file_item?.file_name;
         requireThat(typeof name === 'string' && supported(name), '不支持这个文件名或格式。');
-        const bytes = await this.api.download(item);
-        entries.push(await addFile(this.inbox, randomUUID().slice(0, 8) + '_' + name, bytes, this.signal));
+        const chunks = await this.api.download(item);
+        entries.push(await addFile(this.inbox, randomUUID().slice(0, 8) + '_' + name, chunks, this.signal));
         this.log('已收取 · ' + name);
       }
       this.state.selection = entries;
-      if (!text) return this.text(context, '已保存至微信收件箱。\n' + this.list() + '\n回复“修改 1 具体要求”可用 DeepSeek 编辑 DOCX、XLSX 或文字版 PDF，另存并发回。也可回复“整理图纸 1”或“设备清单 1”。');
+      if (!text) {
+        const hints = [];
+        const drawing = entries.findIndex(e => kinds.drawings.test(e.name)) + 1;
+        const equipment = entries.findIndex(e => kinds.equipment.test(e.name)) + 1;
+        const editable = entries.findIndex(e => e.size <= documentLimit && /\.(docx|xlsx|pdf)$/iu.test(e.name)) + 1;
+        if (drawing) hints.push('回复“整理图纸 ' + drawing + '”或“极速整理 ' + drawing + '”。');
+        if (equipment) hints.push('回复“设备清单 ' + equipment + '”生成清单。');
+        if (editable) hints.push('回复“修改 ' + editable + ' 具体要求”可用 DeepSeek 编辑正文，另存并发回。');
+        return this.text(context, ['已保存至微信收件箱。', this.list(), ...hints].join('\n'));
+      }
     }
     requireThat(text && text.length <= 3000, '请发送文字或可处理的文件。');
     const local = this.pending && /^\d{6}$/u.test(text) ? { action: 'confirm', pin: text } : command(text);
@@ -207,7 +216,8 @@ export class Assistant {
     requireThat(source.send);
     const dest = this.root(request.dest.id);
     const name = basename(request.entry.name);
-    await addFile(dest, name, await readChosen(source, request.entry), this.signal);
+    await withChosen(source, request.entry, this.signal, data =>
+      addFile(dest, name, Buffer.isBuffer(data) ? data : data.read(), this.signal));
     this.log('已复制 · ' + name);
     return this.text(context, '已复制到 ' + basename(dest.path) + '。');
   }
@@ -237,14 +247,15 @@ export class Assistant {
     const entry = entries[0];
     if (!processing) {
       requireThat(entries.length === 1, '一次请选择一个文件。');
-      const data = await readChosen(roots[0], entry);
-      if (action === 'send') return this.send(context, basename(entry.name), data);
+      if (action === 'send')
+        return withChosen(roots[0], entry, this.signal, data => this.send(context, basename(entry.name), data));
       requireThat(/\.(pdf|png|jpe?g|webp)$/iu.test(entry.name), '可截图 PDF、PNG、JPEG 和 WebP。');
-      const image = await this.preview({ page: intent.page ?? 1, region: intent.region, pdf: /\.pdf$/iu.test(entry.name) }, data, this.signal);
+      const image = await withChosen(roots[0], entry, this.signal, data =>
+        this.preview({ page: intent.page ?? 1, region: intent.region, pdf: /\.pdf$/iu.test(entry.name) }, data, this.signal));
       return this.send(context, '文件截图.png', image, true);
     }
     requireThat(entries.every(e => kinds[action].test(e.name)), '所选文件的格式不适用于此任务。');
-    requireThat(entries.every(e => e.size && e.size <= 1024 ** 3), '请使用非空且不超过 1 GiB 的本机资料。');
+    requireThat(entries.every(e => e.size && e.size <= limit), '请使用非空且不超过 1 GiB 的本机资料。');
     if (action === 'drawings') this.checkModel(roots);
     const files = entries.map((e, i) => join(roots[i].path, e.name));
     const project = basename(entry.name, extname(entry.name)).replace(/^[a-f0-9]{8}_/u, '').slice(0, 96);
@@ -312,7 +323,8 @@ export class Assistant {
     requireThat(task.kind === 'lookup' && job.matches?.length, '没有可预览的查找结果。');
     const match = at(job.matches, number);
     const path = await this.backend.sourcePath(task.id, number - 1, 'lookup');
-    const image = await this.preview({ page: match.page, outline: match.outline, pdf: true }, await readSafe(path), this.signal);
+    const image = await withTransfer(path, undefined, this.signal, data =>
+      this.preview({ page: match.page, outline: match.outline, pdf: true }, data, this.signal));
     await this.text(context, [match.term, match.location, match.title, '第 ' + match.page + ' 页', match.estimated ? '估算范围，请复核' : ''].filter(Boolean).join(' · '));
     return this.send(context, '图纸局部.png', image, true);
   }
@@ -325,7 +337,7 @@ export class Assistant {
     for (const name of job.artifacts ?? []) {
       try {
         const path = await this.backend.artifactPath(task.kind, task.id, name);
-        await this.send(context, basename(name), await readSafe(path));
+        await withTransfer(path, undefined, this.signal, data => this.send(context, basename(name), data));
       } catch (error) {
         await reply(basename(name) + ' 未发送。' + (error instanceof Notice ? error.message : '请在电脑上查看，或回复“结果 ' + task.no + '”重试。'));
       }

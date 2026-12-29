@@ -363,7 +363,7 @@ def main():
         result = process(sys.stdin.buffer.read(MAX_FILE + 1), options)
         if isinstance(result, tuple):
             payload, count = result
-            check(0 < len(payload) <= MAX_FILE, '结果超过微信文件大小限制，请拆分后再试。')
+            check(0 < len(payload) <= MAX_FILE, '结果超过正文编辑的 32 MiB 限制，请拆分后再试。')
             header = {'count': count}
         else:
             header = result

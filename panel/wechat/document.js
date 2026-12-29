@@ -4,7 +4,7 @@ import { basename, extname, join } from 'node:path';
 import { workspace, runtime } from '../jobs.js';
 import { addFile, locate, readChosen } from './files.js';
 import { deepSeekJSON } from './intent.js';
-import { limit, Notice } from './ilink.js';
+import { documentLimit, Notice } from './ilink.js';
 
 const worker = join(workspace, 'processors', 'wechat_document.py');
 const system = [
@@ -31,7 +31,7 @@ function documentIO(bytes, options, signal) {
     const parts = [];
     child.stdout.on('data', chunk => {
       size += chunk.length;
-      if (size > (options.edits ? limit + 1024 : 1024 * 1024)) {
+      if (size > (options.edits ? documentLimit + 1024 : 1024 * 1024)) {
         child.kill();
         failed();
       } else parts.push(chunk);
