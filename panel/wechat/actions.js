@@ -78,6 +78,8 @@ export class Assistant {
     this.signal.throwIfAborted();
     const context = message.context_token;
     const items = message.item_list ?? [];
+    const inMenu = this.inMenu;
+    this.inMenu = false;
     const files = items.filter(i => i.type === 4 || i.type === 2);
     const text = items.map(i => i.text_item?.text || i.voice_item?.text || '').join(' ').trim();
     if (files.length) {
@@ -106,7 +108,7 @@ export class Assistant {
       }
     }
     requireThat(text && text.length <= 3000, '请发送文字或可处理的文件。');
-    const local = this.pending && /^\d{6}$/u.test(text) ? { action: 'confirm', pin: text } : command(text);
+    const local = this.pending && /^\d{6}$/u.test(text) ? { action: 'confirm', pin: text } : command(text, inMenu);
     let intent = local;
     if (!intent) {
       requireThat(this.state.preferences.chat, '自然语言暂不可用，请回复“菜单”使用本地指令。');
@@ -119,7 +121,9 @@ export class Assistant {
     if (intent.action !== 'confirm') this.pending = null;
     const reply = msg => this.text(context, msg);
     switch (intent.action) {
-      case 'help': return reply(help);
+      case 'help':
+        this.inMenu = true;
+        return reply(intent.text ?? help);
       case 'edit': return editDocument(this, local ?? {}, text, context);
       case 'chooseScreenshot': return reply('要截哪一项？请回复“电脑截图”“列表截图”或“文件夹截图 1”。要看第 1 份 PDF 或图片，请回复“截图 1”。');
       case 'folder': case 'turn': case 'allPages': case 'enter': case 'parent':

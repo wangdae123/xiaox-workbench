@@ -34,6 +34,32 @@ async function fixture(t) {
   return { assistant, send, state, dir, temp, roots, inbox, texts, files };
 }
 
+test('numbered menu shows short local help without acting on file or task numbers', async t => {
+  const { assistant, state, send, texts, files } = await fixture(t);
+  assistant.planner = async () => assert.fail('menu should not need the model');
+  await send('菜单');
+  const menu = texts.at(-1);
+  const rows = menu.split('\n').filter(line => /^\d+\./u.test(line));
+  assert.equal(rows.length, 7);
+  assert.ok(menu.length < 180);
+  for (const [index, row] of rows.entries()) {
+    const number = String(index + 1);
+    assert.ok(row.startsWith(number + '. '));
+    await send(number);
+    assert.equal(texts.at(-1).split('\n')[0], row.split('　')[0]);
+    assert.match(texts.at(-1), /回复“菜单”返回/);
+  }
+  await send('9');
+  assert.equal(texts.at(-1), menu);
+  await send('菜单 1');
+  assert.match(texts.at(-1), /整理图纸 1/);
+  await send('任务');
+  assert.match(texts.at(-1), /还没有微信任务/);
+  assert.equal(command('1'), null);
+  assert.deepEqual(files, []);
+  assert.deepEqual(state.tasks, []);
+});
+
 test('accepts only private inbound messages from the QR owner', () => {
   assert.ok(accepts(account, message('菜单')));
   for (const change of [{ message_type: 2 }, { from_user_id: 'someone' }, { group_id: 'group' },
