@@ -219,29 +219,43 @@ export async function addFile(root, name, source, signal) {
 export async function search(roots, query, signal, recursive = true) {
   const matches = [];
   const words = query.normalize('NFC').toLowerCase().split(/\s+/u).filter(Boolean);
-  let count = 0;
+  let count = 0, unavailable = 0;
+  const incomplete = new Set();
   for (const root of roots) {
-    await checkRoot(root);
+    signal.throwIfAborted();
     const dirs = [''];
+    try {
+      await checkRoot(root);
+    } catch {
+      unavailable++;
+      continue;
+    }
     while (dirs.length && count < 10000) {
       const dir = dirs.pop();
       const path = join(root.path, dir);
-      if (await realpath(path).catch(() => '') !== path) continue;
-      const listing = await opendir(path).catch(() => null);
-      if (!listing) continue;
-      for await (const item of listing) {
+      try {
+        if (await realpath(path) !== path) {
+          incomplete.add(root.id);
+          continue;
+        }
+        for await (const item of await opendir(path)) {
+          signal.throwIfAborted();
+          if (++count > 10000) break;
+          if (!safePart(item.name) || item.isSymbolicLink()) continue;
+          const name = join(dir, item.name);
+          if (recursive && item.isDirectory() && name.split(sep).length <= 10) dirs.push(name);
+          if (!item.isFile() || !supported(item.name)) continue;
+          const label = join(basename(root.path), name).normalize('NFC').toLowerCase();
+          if (!words.every(word => label.includes(word))) continue;
+          try { matches.push(await locate(root, name)); }
+          catch { incomplete.add(root.id); }
+        }
+      } catch {
         signal.throwIfAborted();
-        if (++count > 10000) break;
-        if (!safePart(item.name) || item.isSymbolicLink()) continue;
-        const name = join(dir, item.name);
-        if (recursive && item.isDirectory() && name.split(sep).length <= 10) dirs.push(name);
-        if (!item.isFile() || !supported(item.name)) continue;
-        const label = join(basename(root.path), name).normalize('NFC').toLowerCase();
-        if (!words.every(word => label.includes(word))) continue;
-        const entry = await locate(root, name).catch(() => null);
-        if (entry) matches.push(entry);
+        incomplete.add(root.id);
       }
     }
   }
-  return { matches: matches.sort((a, b) => b.time - a.time), truncated: count >= 10000 };
+  return { matches: matches.sort((a, b) => b.time - a.time), truncated: count >= 10000,
+    unavailable: unavailable + incomplete.size };
 }

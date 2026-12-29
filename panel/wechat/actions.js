@@ -4,7 +4,7 @@ import * as jobs from '../jobs.js';
 import { createDrawingVision, createLookupVision } from '../drawing-vision.js';
 import { command, help, interpret } from './intent.js';
 import { addFile, locate, render, search, stageChosen, supported, withChosen, withTransfer } from './files.js';
-import { editDocument } from './document.js';
+import { confirmDocument, editDocument } from './document.js';
 import { FolderBrowser } from './folder.js';
 import { Notice, documentLimit, limit } from './ilink.js';
 
@@ -74,6 +74,29 @@ export class Assistant {
     this.log('已发送 · ' + name);
   }
 
+  // Persist invalidation first so a crash during delivery also fails closed.
+  async invalidateSelection() {
+    this.state.selection = [];
+    this.state.selectionUncertain = true;
+    this.pending = null;
+    await this.save();
+  }
+
+  async publish(entries, deliver) {
+    if (!this.state.selectionUncertain) await this.invalidateSelection();
+    try {
+      await deliver();
+      this.signal.throwIfAborted();
+    } catch (error) {
+      this.signal.throwIfAborted();
+      const reason = error instanceof Notice ? error.message : '微信未确认收到文件列表。';
+      throw new Notice(reason + '编号已失效，请重新查找或打开文件夹。');
+    }
+    this.state.selection = entries;
+    this.state.selectionUncertain = false;
+    await this.save();
+  }
+
   async handle(message) {
     this.signal.throwIfAborted();
     const context = message.context_token;
@@ -86,8 +109,7 @@ export class Assistant {
       this.browser.clear();
       requireThat(files.length <= 5, '请每次发送不超过 5 个附件。');
       const entries = [];
-      this.state.selection = [];
-      this.pending = null;
+      await this.invalidateSelection();
       for (const item of files) {
         const name = item.type === 2 ? '微信图片.jpg' : item.file_item?.file_name;
         requireThat(typeof name === 'string' && supported(name), '不支持这个文件名或格式。');
@@ -95,17 +117,18 @@ export class Assistant {
         entries.push(await addFile(this.inbox, randomUUID().slice(0, 8) + '_' + name, chunks, this.signal));
         this.log('已收取 · ' + name);
       }
-      this.state.selection = entries;
+      const hints = [];
       if (!text) {
-        const hints = [];
         const drawing = entries.findIndex(e => kinds.drawings.test(e.name)) + 1;
         const equipment = entries.findIndex(e => kinds.equipment.test(e.name)) + 1;
         const editable = entries.findIndex(e => e.size <= documentLimit && /\.(docx|xlsx|pdf)$/iu.test(e.name)) + 1;
         if (drawing) hints.push('回复“整理图纸 ' + drawing + '”或“极速整理 ' + drawing + '”。');
         if (equipment) hints.push('回复“设备清单 ' + equipment + '”生成清单。');
         if (editable) hints.push('回复“修改 ' + editable + ' 具体要求”可用 DeepSeek 编辑正文，另存并发回。');
-        return this.text(context, ['已保存至微信收件箱。', this.list(), ...hints].join('\n'));
       }
+      await this.publish(entries, () => this.text(context,
+        ['已保存至微信收件箱。', this.list(entries), ...hints].join('\n')));
+      if (!text) return;
     }
     requireThat(text && text.length <= 3000, '请发送文字或可处理的文件。');
     const local = this.pending && /^\d{6}$/u.test(text) ? { action: 'confirm', pin: text } : command(text, inMenu);
@@ -119,6 +142,9 @@ export class Assistant {
     }
     this.signal.throwIfAborted();
     if (intent.action !== 'confirm') this.pending = null;
+    if (this.state.selectionUncertain && !intent.query &&
+        ['send', 'edit', 'image', 'copy', 'drawings', 'equipment', 'enter'].includes(intent.action))
+      throw new Notice('文件编号已失效，请重新查找或打开文件夹。');
     const reply = msg => this.text(context, msg);
     switch (intent.action) {
       case 'help':
@@ -149,8 +175,8 @@ export class Assistant {
     }
   }
 
-  list() {
-    return this.state.selection.map((item, i) => (i + 1) + '. ' + basename(this.root(item.root).path)
+  list(entries) {
+    return entries.map((item, i) => (i + 1) + '. ' + basename(this.root(item.root).path).slice(-28)
       + '/' + item.name.slice(-106) + ' · ' + new Date(item.time).toLocaleDateString('zh-CN')).join('\n');
   }
 
@@ -168,7 +194,8 @@ export class Assistant {
         ? '请选择授权文件夹，例如“文件夹截图 1”。\n' + roots.map((r, i) => (i + 1) + '. ' + basename(r.path)).join('\n')
         : '请先在电脑上添加文件夹，或回复“查找 关键词”查找收件箱文件。');
       requireThat(root.send, '此目录不允许发送，请重新添加文件夹。');
-      const { matches, truncated } = await search([root], '', this.signal, !intent.direct);
+      const { matches, truncated, unavailable } = await search([root], '', this.signal, !intent.direct);
+      requireThat(!unavailable, '目录不可用或列表不完整，请检查目录后重试。');
       requireThat(matches.length, '该目录下没有可列出的支持格式文件。');
       const page = intent.page ?? 1;
       const total = Math.ceil(matches.length / 10);
@@ -189,10 +216,9 @@ export class Assistant {
         size: entry.size, time: entry.time });
     }
     const image = await this.preview({ listing: { title, note, rows } }, undefined, this.signal);
-    await this.send(context, '文件列表.png', image, true);
-    this.state.selection = entries;
-    if (!intent.direct) this.browser.clear();
-    return { pages };
+    if (intent.direct) return { pages, entries, image };
+    await this.publish(entries, () => this.send(context, '文件列表.png', image, true));
+    this.browser.clear();
   }
 
   ask(intent, reply) {
@@ -212,6 +238,7 @@ export class Assistant {
     const request = this.pending;
     this.pending = null;
     requireThat(request && request.pin === pin && Date.now() <= request.until, '确认码无效或已过期。');
+    if (request.edit) return confirmDocument(this, request.edit, context);
     if (!request.entry) {
       requireThat(this.state.preferences.screen);
       return this.send(context, '电脑截屏.png', await this.preview({ screen: true }, undefined, this.signal), true);
@@ -229,22 +256,26 @@ export class Assistant {
   async fileCommand(intent, context) {
     const { action, query } = intent;
     const processing = Object.hasOwn(kinds, action);
+    let selection = this.state.selection;
     let indices = intent.indices ?? [intent.index ?? (this.state.selection.length === 1 ? 1 : undefined)];
     if (query || action === 'find') {
       this.browser.clear();
       requireThat(typeof query === 'string' && query.trim() && query.length <= 150, '请说明要查找的文件名。');
-      this.state.selection = [];
-      const { matches, truncated } = await search([...this.state.roots, this.inbox], query, this.signal);
+      await this.invalidateSelection();
+      const { matches, truncated, unavailable } = await search([...this.state.roots, this.inbox], query, this.signal);
       const result = processing ? matches.filter(m => kinds[action].test(m.name)) : matches;
-      this.state.selection = result.slice(0, 10);
-      requireThat(result.length, '未找到符合条件的文件。' + (truncated ? '扫描已达上限，请缩小授权范围。' : ''));
-      if (action === 'find' || (result.length > 1 && intent.latest !== true) || truncated)
-        return this.text(context, (truncated ? '只扫描了前 1 万项。' : '') + '按修改时间列出前 10 个匹配文件：\n'
-          + this.list() + '\n请回复操作和编号，如“发送 1”或“整理图纸 1,2”。');
+      const warning = (unavailable ? unavailable + ' 个目录不可用或读取不完整。' : '')
+        + (truncated ? '只扫描了前 1 万项。' : '');
+      requireThat(result.length, warning + '未找到符合条件的文件。');
+      selection = result.slice(0, 10);
+      if (action === 'find' || (result.length > 1 && intent.latest !== true) || warning)
+        return this.publish(selection, () => this.text(context, warning + '按修改时间列出前 10 个匹配文件：\n'
+          + this.list(selection) + '\n请回复操作和编号，如“发送 1”或“整理图纸 1,2”。'));
+      // Use a direct query once without creating unseen list numbers.
       indices = [1];
     }
     requireThat(Array.isArray(indices) && indices.length >= 1 && indices.length <= 10);
-    const entries = indices.map(n => at(this.state.selection, n));
+    const entries = indices.map(n => at(selection, n));
     const roots = entries.map(e => this.root(e.root));
     requireThat(roots.every(r => r.send), '目录发送权限不可用，请重新添加文件夹。');
     this.signal.throwIfAborted();
@@ -300,6 +331,11 @@ export class Assistant {
     this.signal.throwIfAborted();
     task.label = summary(job);
     task.context = context;
+    if (busy.has(job.status)) task.watching = true;
+    if (task.retry) {
+      if (task.retry.phase === 'read' || !task.watching) delete task.retry;
+      task.watching = true;
+    }
     if (intent.action === 'lookup') {
       this.checkModel(roots);
       requireThat(process.platform === 'darwin', '图纸查找目前仅支持 Mac。');
@@ -315,6 +351,9 @@ export class Assistant {
       const systems = Object.fromEntries(job.unknown.map((row, i) => [row.id, at(job.options, intent.choices[i])]));
       await this.backend.exportJob({ id: task.id, systems });
       task.watching = true;
+      task.pendingReview = false;
+      delete task.delivery;
+      delete task.retry;
       task.label = job.project + ' · 导出中';
       return this.text(context, '正在生成 XLS。');
     }
@@ -333,50 +372,98 @@ export class Assistant {
     return this.send(context, '图纸局部.png', image, true);
   }
 
-  async deliver(task, job, context) {
-    const reply = msg => this.text(context, msg);
-    if (job.status === 'preview') return reply(review(task, job));
-    await reply('任务 ' + task.no + ' · ' + summary(job) + (job.matches?.length ? '\n回复“局部 ' + task.no + ' 1”查看第 1 处。' : ''));
-    if (!['completed', 'partial'].includes(job.status)) return;
-    for (const name of job.artifacts ?? []) {
-      try {
-        const path = await this.backend.artifactPath(task.kind, task.id, name);
-        await withTransfer(path, undefined, this.signal, data => this.send(context, basename(name), data));
-      } catch (error) {
-        await reply(basename(name) + ' 未发送。' + (error instanceof Notice ? error.message : '请在电脑上查看，或回复“结果 ' + task.no + '”重试。'));
-      }
+  async retry(task, phase, missing = false) {
+    this.signal.throwIfAborted();
+    const attempts = (task.retry?.phase === phase ? task.retry.attempts : 0) + 1;
+    task.retry = { phase, attempts, at: Date.now() + 3000 * 2 ** (attempts - 1) };
+    task.watching = attempts < 5;
+    if (missing && attempts >= 3) {
+      task.watching = false;
+      task.label = '找不到本机批次，请检查批次记录';
     }
-    if (job.matches?.length) await this.detail(task, job, context, 1);
+    const why = missing ? '找不到本机批次' : phase === 'read' ? '读取状态失败' : '通知或回传未完成';
+    this.log('任务 ' + task.no + ' · ' + why + (task.watching ? '，将重试' : '，已暂停，可回复“进度 ' + task.no + '”恢复'));
+    await this.save();
+  }
+
+  async deliver(task, job, context) {
+    const label = '任务 ' + task.no + ' · ' + summary(job);
+    if (busy.has(job.status)) return this.text(context, label);
+    // Manual and automatic delivery share one persisted round. After it
+    // completes, a later explicit request starts a fresh round.
+    if (task.delivery?.status !== job.status) task.delivery = { status: job.status, sent: [] };
+    const round = task.delivery;
+    task.pendingReview = job.status === 'preview';
+    let failed = false;
+    const once = async (key, send) => {
+      if (round.sent.includes(key)) return;
+      try { await send(); }
+      catch (error) {
+        this.signal.throwIfAborted();
+        failed = true;
+        if (key !== 'summary') {
+          const name = key === 'detail' ? '局部截图' : basename(key.slice(5));
+          const reason = error instanceof Notice ? error.message : '';
+          await this.text(context, name + ' 未发送。' + reason + '可回复“结果 ' + task.no + '”重试。').catch(() => {});
+        }
+        return;
+      }
+      round.sent.push(key);
+      await this.save();
+    };
+    await once('summary', () => this.text(context, task.pendingReview ? review(task, job)
+      : label + (job.matches?.length ? '\n回复“局部 ' + task.no + ' 1”查看第 1 处。' : '')));
+    if (['completed', 'partial'].includes(job.status)) {
+      for (const name of job.artifacts ?? []) {
+        await once('file:' + name, async () => {
+          const path = await this.backend.artifactPath(task.kind, task.id, name);
+          await withTransfer(path, undefined, this.signal, data => this.send(context, basename(name), data));
+        });
+      }
+      if (job.matches?.length) await once('detail', () => this.detail(task, job, context, 1));
+    }
+    if (failed) return this.retry(task, 'delivery');
+    task.watching = false;
+    delete task.delivery;
+    delete task.retry;
+    this.log('任务 ' + task.no + ' · ' + phases[job.status]);
+    await this.save();
   }
 
   async tick() {
     for (const task of this.state.tasks.filter(t => t.watching)) {
       this.signal.throwIfAborted();
-      try {
-        if (!task.roots.every(id => this.root(id).send)) { task.watching = false; continue; }
-        const job = await this.backend.getJob(task.kind, task.id);
-        task.label = summary(job);
-        if (busy.has(job.status)) {
-          const stats = job.progress;
-          const done = stats?.completed ?? stats?.index ?? 0;
-          if (!task.halfway && stats?.total > 1 && done < stats.total && done * 2 >= stats.total) {
-            task.halfway = true;
-            await this.save();
-            await this.text(task.context, '任务 ' + task.no + ' · ' + task.label).catch(() => {});
-          }
-          continue;
-        }
+      if (!task.roots.every(id => (id === this.inbox.id ? this.inbox : this.state.roots.find(r => r.id === id))?.send)) {
         task.watching = false;
-        task.pendingReview = job.status === 'preview';
+        this.log('任务 ' + task.no + ' · 目录授权已撤销，已停止通知');
         await this.save();
-        await this.deliver(task, job, task.context);
-        this.log('任务 ' + task.no + ' · ' + phases[job.status]);
-      } catch {
-        this.signal.throwIfAborted();
-        task.watching = false;
-        this.log('任务 ' + task.no + ' 通知失败，可在微信查询结果');
+        continue;
       }
-      await this.save();
+      if (task.retry?.at > Date.now()) continue;
+      let job;
+      try {
+        job = await this.backend.getJob(task.kind, task.id);
+      } catch (error) {
+        await this.retry(task, 'read', error.code === 'ENOENT');
+        continue;
+      }
+      this.signal.throwIfAborted();
+      if (task.retry?.phase === 'read') {
+        delete task.retry;
+        await this.save();
+      }
+      task.label = summary(job);
+      if (busy.has(job.status)) {
+        const stats = job.progress;
+        const done = stats?.completed ?? stats?.index ?? 0;
+        if (!task.halfway && stats?.total > 1 && done < stats.total && done * 2 >= stats.total) {
+          task.halfway = true;
+          await this.save();
+          await this.text(task.context, '任务 ' + task.no + ' · ' + task.label).catch(() => {});
+        }
+        continue;
+      }
+      await this.deliver(task, job, task.context);
     }
   }
 }

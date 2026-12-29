@@ -4,7 +4,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openDirectory, workspace } from '../jobs.js';
-import { finderPermission, testFolderWindow } from './folder.js';
+import { finderPermission } from './folder.js';
 import { Assistant } from './actions.js';
 import { link, Notice } from './ilink.js';
 import { authorize, chooseDirectory, folderPermissions, render, screenPermission } from './files.js';
@@ -246,7 +246,13 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
       const stored = JSON.parse(await readFile(path, 'utf8'));
       if (await realpath(path) !== path || !Array.isArray(stored.roots) || !stored.preferences) throw Error('Bad state');
       state = stored;
-      if (enableFeatures(state)) await save();
+      // Pre-upgrade versions saved numbers even on a failed reply.
+      const unverified = state.selection?.length && state.selectionUncertain !== false;
+      if (unverified) {
+        state.selection = [];
+        state.selectionUncertain = true;
+      }
+      if (enableFeatures(state) || unverified) await save();
       if (state.paused) status = 'paused';
       else start();
     } catch (error) {
@@ -298,10 +304,6 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         await ensureInbox(path);
         await openFolder(path);
       } catch { throw new Notice('无法打开微信收件箱，请检查本机文件夹权限。'); }
-      return;
-    }
-    if (args.op === 'test-folder') {
-      log(await testFolderWindow());
       return;
     }
     if (args.op === 'request-access') {

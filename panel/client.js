@@ -991,7 +991,6 @@ window.__ModuleLoader__.load({
     };
 
     function Wechat({ invoke, isOpen }) {
-      const [tested, setTested] = useState('');
       const [data, setData] = useState(null);
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState('');
@@ -1019,11 +1018,9 @@ window.__ModuleLoader__.load({
       async function act(op, args = {}) {
         serial.current++;
         setBusy(true); setError(''); setConfirm(false);
-        setTested('');
         try {
           const result = await invoke({ action: 'wechat', op, ...args });
           setData(result);
-          if (op === 'test-folder') setTested(result.events[0]?.text);
         }
         catch (reason) { setError(reason.message); }
         finally { setBusy(false); setPin(''); }
@@ -1042,8 +1039,6 @@ window.__ModuleLoader__.load({
               h('p', { role: 'status', className: 'fc-wx-state', 'data-on': status === 'online' }, wechatStatus[status])),
             h('div', { className: 'fc-actions' },
               (!bound || reconnect) && !qr ? button(reconnect ? '重新扫码' : '连接微信', () => act('connect'), { primary: true, disabled: busy }) : null,
-              bound && !qr && !reconnect && !needScreen && !needAccess
-                ? button('本机测试翻页', () => act('test-folder'), { disabled: busy, title: '仅用临时示例文件测试截图和翻页，不发送到微信' }) : null,
               bound && !qr && !reconnect ? button(status === 'paused' ? '恢复服务' : '暂停服务',
                 () => act(status === 'paused' ? 'resume' : 'pause'), { disabled: busy, primary: status === 'paused' }) : null,
               bound ? button('解除绑定', () => setConfirm(true), { disabled: busy })
@@ -1062,7 +1057,6 @@ window.__ModuleLoader__.load({
           h('p', { className: 'fc-subtle' }, bound
             ? '在微信回复“菜单”查看指令。电脑需保持唤醒并运行 DSH。自然语言消息、编辑所需的文档文字及识别所需的图块会发送给 DeepSeek。'
             : '扫码后仅接受绑定微信的私聊。可在手机上查找文件、接收截图、整理图纸和生成设备清单。'),
-          tested && bound ? h('p', { className: 'fc-subtle', role: 'status' }, tested) : null,
           bound && !qr && (needScreen || needAccess) ? h('div', { className: 'fc-wx-row' },
             h('div', { className: 'fc-warn', role: 'status' },
               needScreen ? h('p', null, data.screenAccess === 'denied'

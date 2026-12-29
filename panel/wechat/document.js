@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomInt, randomUUID } from 'node:crypto';
 import { basename, extname, join } from 'node:path';
 import { workspace, runtime } from '../jobs.js';
 import { addFile, locate, readChosen } from './files.js';
@@ -73,6 +73,14 @@ export async function editDocument(a, intent, text, context) {
   const n = index ?? (selected.length === 1 ? 1 : 0);
   const entry = selected[n - 1];
   if (!entry) throw new Notice('请指定当前列表的文件编号，例如“修改 2 把日期改为 2026 年 12 月 1 日”。');
+  if (intent.resume || /^(?:请|帮我|\s)*继续(?:修改|改)/u.test(text)) {
+    const last = a.lastEdit;
+    if (!last || last.version !== entry.version || last.name !== entry.name || last.root !== entry.root) {
+      const prior = last ? '上一版是“' + basename(last.name) + '”。' : '没有可核对的上一版。';
+      throw new Notice(prior + '当前选中“' + basename(entry.name) + '”。请查找上一版，或明确回复“修改 '
+        + n + ' 具体要求”修改当前文件。');
+    }
+  }
   const kind = extname(entry.name).slice(1).toLowerCase();
   if (!['docx', 'xlsx', 'pdf'].includes(kind)) throw new Notice('支持 DOCX、XLSX、文字版 PDF。旧版 DOC 和 XLS 请先另存为新格式。');
   const root = a.root(entry.root);
@@ -83,35 +91,69 @@ export async function editDocument(a, intent, text, context) {
   const previous = a.lastEdit?.version === entry.version ? a.lastEdit.instruction : undefined;
   await a.text(context, '正在用 DeepSeek 修改“' + basename(entry.name).replace(/^[a-f0-9]{8}_/u, '') + '”，将另存为副本。');
   const request = { kind, instruction, previous, ...meta };
-  let result;
+  let result, edits;
   for (let attempt = 0; attempt < 2; attempt++) {
     const plan = await deepSeekJSON(a.ctx, system, request, a.signal, { maxTokens: 8192, timeout: 120000 });
     if (!Array.isArray(plan?.edits))
       throw new Notice('未收到完整的 DeepSeek 修改方案，未修改文件。请检查登录和网络，或缩小修改范围后重试。');
     if (!plan.edits.length) throw new Notice('DeepSeek 未给出可应用的修改。请说明位置、原文和希望改成的内容。');
     try {
-      result = await documentIO(source, { kind, instruction, edits: plan.edits }, a.signal);
+      edits = plan.edits;
+      result = await documentIO(source, { kind, instruction, edits }, a.signal);
       break;
     } catch (error) {
       if (attempt || !(error instanceof Notice) || !error.message.startsWith('修改内容与原文不符')) throw error;
       request.retry = '上次位置或原文不匹配。仅使用 blocks 给出的 id，每个位置最多一项，old 必须逐字复制该位置的完整内容。';
     }
   }
+  const edit = { entry, kind, instruction, edits, skippedPages: meta.noTextPages?.length ?? 0 };
+  if (result.meta.review !== undefined) {
+    const pin = String(randomInt(100000, 1000000));
+    const preview = '“' + basename(entry.name) + '”拟修改 ' + result.meta.count + ' 处，尚未写入。\n'
+      + result.meta.review + '\n核对后 5 分钟内回复“确认 ' + pin + '”，或回复“取消”。';
+    if (preview.length > 1850) throw new Notice('修改较多，无法完整预览。请缩小范围或分次修改。');
+    await a.text(context, preview);
+    a.pending = { pin, until: Date.now() + 300000, edit };
+    return;
+  }
+  return finishDocument(a, edit, result, context);
+}
+
+// Only a live, single-use local confirmation can approve the exact plan
+// shown to the user. Never ask the model to regenerate it after approval.
+export async function confirmDocument(a, edit, context) {
+  const { entry, kind, instruction, edits } = edit;
+  const root = a.root(entry.root);
+  if (!root.send || !root.model || !a.inbox.write || !a.state.selection.some(e =>
+    e?.version === entry.version && e.name === entry.name && e.root === entry.root))
+    throw new Notice('文件或授权已变化，请重新选择。');
+  const source = await readChosen(root, entry);
+  const result = await documentIO(source, { kind, instruction, edits, confirmed: true }, a.signal);
+  return finishDocument(a, edit, result, context);
+}
+
+async function finishDocument(a, edit, result, context) {
+  const { entry, kind, instruction, skippedPages } = edit;
+  if (!result.bytes.length || !result.meta.count) throw new Notice('未生成修改版，请重新核对修改要求。');
   a.signal.throwIfAborted();
-  if (!a.root(entry.root).send || (await locate(root, entry.name)).version !== entry.version)
+  const root = a.root(entry.root);
+  if (!root.send || !root.model || !a.inbox.write || (await locate(root, entry.name)).version !== entry.version)
     throw new Notice('处理期间原件有变化，请重新选择文件。');
   const name = outputName(entry, kind);
   const copy = await addFile(a.inbox, randomUUID().slice(0, 8) + '_' + name, result.bytes, a.signal);
-  a.state.selection = [copy];
-  a.lastEdit = { version: copy.version, instruction: instruction.slice(0, 500) };
   a.log('已保存修改版 · ' + name);
-  await a.save();
-  try { await a.send(context, name, result.bytes); }
-  catch {
-    a.signal.throwIfAborted();
-    throw new Notice('修改版已保存至微信收件箱，微信未确认收到文件。回复“发送 1”即可重发。');
-  }
-  const skipped = meta.noTextPages?.length ? '其中 ' + meta.noTextPages.length + ' 页未提取到文字，已保留原样。' : '';
+  let failed = false;
+  await a.publish([copy], async () => {
+    try { await a.send(context, name, result.bytes); }
+    catch {
+      a.signal.throwIfAborted();
+      failed = true;
+      await a.text(context, '修改版已保存至微信收件箱。\n' + a.list([copy]));
+    }
+  });
+  a.lastEdit = { ...copy, instruction: instruction.slice(0, 500) };
+  if (failed) throw new Notice('微信未确认收到修改版。回复“发送 1”即可重发。');
+  const skipped = skippedPages ? '其中 ' + skippedPages + ' 页未提取到文字，已保留原样。' : '';
   await a.text(context, '已修改 ' + result.meta.count + ({ docx: ' 个文本段', xlsx: ' 个单元格', pdf: ' 个文字块' })[kind]
     + '，原件已保留。' + skipped + '可回复“继续修改 …”接着改这一版。');
 }

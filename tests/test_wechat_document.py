@@ -61,7 +61,7 @@ def pdf():
 
 
 def edit(data, kind, edits, instruction='修改'):
-    return process(data, dict(kind=kind, edits=edits, instruction=instruction))[0]
+    return process(data, dict(kind=kind, edits=edits, instruction=instruction, confirmed=True))[0]
 
 
 def test_word_styles_and_table():
@@ -80,7 +80,7 @@ def test_excel_formula_and_hidden_content():
     blocks = process(source, opts)
     assert 'private' not in str(blocks) and '内部' not in str(blocks)
     assert blocks['blocks']['S1!D2'] == ''
-    data, n = process(source, dict(opts, edits=[dict(id='S1!B2', old='3', new=8),
+    data, n = process(source, dict(opts, confirmed=True, edits=[dict(id='S1!B2', old='3', new=8),
                                                 dict(id='S1!D2', old='', new='=B2*C2')]))
     assert n == 2
     book = load_workbook(io.BytesIO(data))
@@ -193,10 +193,105 @@ def test_reject_unsafe_and_mismatched_changes():
             process(doc.tobytes(), dict(kind='pdf', instruction='修改'))
 
 
+def test_pdf_scope_limits_model_and_writes_even_with_all():
+    import pytest
+    with pymupdf.open() as doc:
+        for i in range(2):
+            page = doc.new_page()
+            for y in (70, 120):
+                page.insert_text((40, y), '春江小学消防工程', fontname='china-s', fontsize=14)
+            page.insert_text((40, 170), f'Page-{i+1}')
+        source = doc.tobytes()
+        second = doc[1].get_pixmap().samples
+    opts = dict(kind='pdf', instruction='只把第1页的春江小学全部改成春江中学')
+    meta = process(source, opts)
+    assert set(meta['blocks']) == {'P1.1', 'P1.2', 'P1.3'}
+    assert 'Page-2' not in str(meta)
+    plan = [dict(id='*', old='春江小学', new='春江中学')]
+    changed, count = process(source, dict(opts, edits=plan))
+    assert count == 2
+    with pymupdf.open(stream=changed, filetype='pdf') as doc:
+        assert doc[0].get_text().count('春江中学') == 2
+        assert doc[1].get_text().count('春江小学') == 2
+        assert doc[1].get_pixmap().samples == second
+    with pytest.raises(Refused):
+        process(source, dict(opts, confirmed=True, edits=[dict(id='P2.1', old='小学', new='中学')]))
+    for page in ['第0页', '第3页', '第1页到第2页', '第1、2页', '第1-2页', '最后一页', '第一页']:
+        with pytest.raises(Refused, match='页码'):
+            process(source, dict(opts, instruction=page + '全部替换'))
+    with pymupdf.open() as doc:
+        for _ in range(101):
+            doc.new_page()
+        doc[100].insert_text((40, 70), 'final')
+        source = doc.tobytes()
+    assert process(source, dict(opts, instruction='第101页全部替换'))['blocks'] == {'P101.1': 'final'}
+    with pytest.raises(Refused, match='100 页'):
+        process(source, dict(opts, instruction='全文替换'))
+
+
+def test_exact_and_excluded_fields_are_checked_before_writing():
+    import pytest
+    opts = dict(kind='docx', instruction='只把春江小学改为春江中学，工期不变')
+    good = dict(id='W1', old='小学', new='中学')
+    extra = dict(id='W2', old='30', new='99')
+    assert process(word(), dict(opts, edits=[good]))[1] == 1
+    for edits in [[good, extra], [dict(good, new='中学99')], [extra]]:
+        with pytest.raises(Refused):
+            process(word(), dict(opts, confirmed=True, edits=edits))
+    with pytest.raises(Refused, match='不变'):
+        edit(word(), 'docx', [extra], '润色全文，工期不变')
+    review = process(word(), dict(kind='docx', instruction='润色正文', edits=[extra]))
+    assert review == {'count': 1, 'review': 'W2  "工期30天" → "工期99天"'}
+
+
+def test_sheet_and_cell_scope_rejects_extra_edits_and_limits_input():
+    import pytest
+    book = load_workbook(io.BytesIO(excel()))
+    book.create_sheet('明细')['B2'] = 50000
+    output = io.BytesIO()
+    book.save(output)
+    source = output.getvalue()
+    opts = dict(kind='xlsx', instruction='在报价表!B2把3改为8')
+    assert process(source, opts)['blocks'] == {'S1!B2': '3'}
+    with pytest.raises(Refused, match='工作表'):
+        process(source, dict(opts, instruction='把B2改成8'))
+    good = dict(id='S1!B2', old=3, new=8)
+    for extra in [dict(id='S3!B2', old=50000, new=0), dict(id='S1!C2', old=50, new=''),
+                  dict(id='S1!D2', old='', new=123)]:
+        with pytest.raises(Refused):
+            process(source, dict(opts, edits=[good, extra], confirmed=True))
+    for wrong in [0, 99, '=2*4']:
+        with pytest.raises(Refused):
+            process(source, dict(opts, edits=[dict(good, new=wrong)]))
+    assert process(excel(), dict(opts, instruction='在B2把3改为8'))['blocks'] == {'S1!B2': '3'}
+    with pytest.raises(Refused, match='原值'):
+        process(excel(), dict(opts, instruction='在B2把4改为8'))
+
+
+def test_formula_grammar_bounds_dependencies_and_intent():
+    import pytest
+    source = excel()
+    for value in ['=B2*', '=D2+1', '=$D$2', '=SUM(B2:D2)', '=SUM()', '=SUM(B2,)', '=IF(B2)',
+                  '=ROUND(B2)', '=B2 C2', '=A1048577', '=XFE1', '=(B2+)', '=+','=(1,2)']:
+        with pytest.raises(Refused, match='公式'):
+            edit(source, 'xlsx', [dict(id='S1!D2', old='', new=value)], 'D2 写入公式')
+    with pytest.raises(Refused, match='公式'):
+        edit(source, 'xlsx', [dict(id='S1!B2', old=3, new='=B3+1')], 'B2 写入公式')
+    with pytest.raises(Refused, match='公式'):
+        edit(source, 'xlsx', [dict(id='S1!B2', old=3, new='=D2'), dict(id='S1!D2', old='', new='=B2')],
+             'B2 写入公式，D2 写入公式')
+    for instruction in ['在D2写入公式 =B2*C2', 'D2 使用 B2×C2']:
+        with pytest.raises(Refused, match='公式'):
+            edit(source, 'xlsx', [dict(id='S1!D2', old='', new='=B2+C2')], instruction)
+        assert process(source, dict(kind='xlsx', instruction=instruction,
+                                    edits=[dict(id='S1!D2', old='', new='=B2*C2')]))[1] == 1
+    assert edit(source, 'xlsx', [dict(id='S1!D2', old='', new='=IF(B2>0,ROUND(B2*C2,2),0)')], 'D2 写入公式')
+
+
 if __name__ == '__main__':
     if len(sys.argv) > 1:
         sys.stdout.buffer.write({'docx': word, 'xlsx': excel, 'pdf': pdf}[sys.argv[1]]())
     else:
         data = sys.stdin.buffer.read()
         kind = 'pdf' if data.startswith(b'%PDF') else ('xlsx' if b'xl/workbook.xml' in data else 'docx')
-        print(json.dumps(process(data, dict(kind=kind, instruction='D2')), ensure_ascii=True))
+        print(json.dumps(process(data, dict(kind=kind, instruction='')), ensure_ascii=True))

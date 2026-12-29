@@ -8,20 +8,13 @@ import sys
 import zipfile
 from difflib import SequenceMatcher
 
+from wechat_scope import Refused, check, check_cells, check_literal, excel_scope, pdf_pages, review_changes
+
 MAX_FILE = 32 * 1024**2
 W = '{http://schemas.openxmlformats.org/wordprocessingml/2006/main}'
 X = '{http://schemas.openxmlformats.org/spreadsheetml/2006/main}'
 REL = '{http://schemas.openxmlformats.org/officeDocument/2006/relationships}id'
 SPACE = '{http://www.w3.org/XML/1998/namespace}space'
-
-
-class Refused(Exception):
-    pass
-
-
-def check(ok, message='修改内容与原文不符，请指定准确的原文和位置。'):
-    if not ok:
-        raise Refused(message)
 
 
 class Blocks:
@@ -156,15 +149,13 @@ def excel_parts(z, blocks, instruction):
     if 'xl/sharedStrings.xml' in z.namelist():
         shared = [''.join(t.text or '' for t in item.iter(X + 't'))
                   for item in xml(z.read('xl/sharedStrings.xml')).iter(X + 'si')]
-    requested = set(re.findall(r'(?<![A-Z0-9])([A-Z]{1,3}[1-9]\d{0,6})(?![A-Z0-9])', instruction.upper()))
+    names = [sheet.get('name') for sheet in workbook.iter(X + 'sheet') if sheet.get('state', 'visible') == 'visible']
+    chosen, requested, expected, originals, unrestricted = excel_scope(instruction, names)
     check(len(requested) <= 100, '一次指定的单元格过多。')
-    # A direct cell edit needs only the requested addresses, not the
-    # contents of every row in the workbook.
-    direct = requested and re.fullmatch(
-        r'(?:请|帮我|把|将|修改|单元格|\s)*[A-Za-z]{1,3}\d+\s*(?:改成|改为|填入|写入|设为)\s*[^，,、。\n]{1,120}[。]?', instruction)
+    direct = requested and not unrestricted
     sheets = {}
     for i, sheet in enumerate(workbook.iter(X + 'sheet'), 1):
-        if sheet.get('state', 'visible') != 'visible':
+        if sheet.get('state', 'visible') != 'visible' or (chosen and sheet.get('name') not in chosen):
             continue
         name = paths.get(sheet.get(REL), '')
         if not name.startswith('xl/worksheets/'):
@@ -195,37 +186,31 @@ def excel_parts(z, blocks, instruction):
             if formula is not None and formula.get('t', 'normal') != 'normal':
                 continue
             value = cell_text(cell, shared)
+            if coord in originals:
+                check(value == originals[coord], '单元格原值和要求不符，请检查表名、位置和原值。')
             if value or coord in requested:
                 blocks.add(prefix + '!' + coord, value, (name, root, cell))
-    return sheets, workbook
+    return sheets, workbook, expected, unrestricted
 
 
-def safe_formula(value):
-    from openpyxl.formula import Tokenizer
-    if len(value) > 512:
-        return False
-    try:
-        tokens = Tokenizer(value).items
-    except Exception:
-        return False
-    depth = 0
-    for t in tokens:
-        if t.type == 'FUNC' and t.subtype == 'OPEN':
-            if t.value.upper()[:-1] not in ('SUM', 'MIN', 'MAX', 'AVERAGE', 'COUNT', 'COUNTA', 'ROUND', 'IF', 'ABS'):
-                return False
-            depth += 1
-        elif t.type == 'PAREN' and t.subtype == 'OPEN':
-            depth += 1
-        elif t.type in ('FUNC', 'PAREN') and t.subtype == 'CLOSE':
-            depth -= 1
-        elif t.type == 'OPERAND' and (t.subtype == 'NUMBER' or
-             (t.subtype == 'RANGE' and re.fullmatch(r'\$?[A-Z]{1,3}\$?[1-9]\d{0,6}(:\$?[A-Z]{1,3}\$?[1-9]\d{0,6})?', t.value, re.I))):
-            pass
-        elif t.value not in ('+', '-', '*', '/', '(', ')', '%', '<', '>', '=', '<=', '>=', '<>', ',', ' '):
-            return False
-        if depth < 0 or depth > 12:
-            return False
-    return bool(tokens) and depth == 0
+def validate_formulas(blocks, changes):
+    from wechat_formula import valid_dependencies
+    affected = {}
+    for key, new in changes.items():
+        if new.startswith('='):
+            name, root, cell = blocks.targets[key]
+            affected.setdefault(name, (root, set()))[1].add(cell.get('r'))
+    for name, (root, changed) in affected.items():
+        formulas = {c.get('r'): '=' + c.findtext(X + 'f', '') for c in root.iter(X + 'c')
+                    if c.find(X + 'f') is not None}
+        for key, value in changes.items():
+            part, _, cell = blocks.targets[key]
+            if part == name:
+                coord = cell.get('r')
+                formulas.pop(coord, None)
+                if value.startswith('='):
+                    formulas[coord] = value
+        check(valid_dependencies(formulas, changed), '公式不完整、引用越界、循环引用或含不支持的计算。')
 
 
 def write_cell(root, cell, value, instruction):
@@ -246,7 +231,7 @@ def write_cell(root, cell, value, instruction):
             cell.remove(child)
     cell.attrib.pop('t', None)
     if value.startswith('='):
-        check(re.search(r'公式|计算|求和|合计|汇总|平均|=|formula|sum\b', instruction, re.I) and safe_formula(value),
+        check(re.search(r'公式|计算|求和|合计|汇总|平均|=|[×÷*/]|formula|sum\b', instruction, re.I),
               '未写入未经请求或不受支持的公式。可使用同一工作表内的常用计算公式。')
         etree.SubElement(cell, X + 'f').text = value[1:]
     elif original == 'n' and re.fullmatch(r'-?(?:0|[1-9]\d*)(?:\.\d+)?', value) and len(value) <= 15:
@@ -258,7 +243,7 @@ def write_cell(root, cell, value, instruction):
         text.text = value
 
 
-def office(data, kind, instruction, plan):
+def office(data, kind, instruction, plan, confirmed):
     from lxml import etree
     blocks = Blocks()
     info = {}
@@ -266,11 +251,19 @@ def office(data, kind, instruction, plan):
         if kind == 'docx':
             word_parts(z, blocks)
         else:
-            info['sheets'], workbook = excel_parts(z, blocks, instruction)
+            info['sheets'], workbook, expected, unrestricted = excel_parts(z, blocks, instruction)
         check(blocks.texts, '没有可编辑的正文或可见单元格，请检查文档是否受保护。')
         if plan is None:
             return dict(info, blocks=blocks.texts)
         changes = blocks.changes(plan, instruction)
+        if kind == 'xlsx':
+            validate_formulas(blocks, changes)
+            exact = check_cells(changes, expected, unrestricted)
+        else:
+            exact = check_literal(blocks.texts, changes, instruction)
+        review = review_changes(blocks, changes, instruction, info.get('sheets'))
+        if not exact and not confirmed:
+            return {'review': review, 'count': len(changes)}
         modified = {}
         for key, value in changes.items():
             name, root, target = blocks.targets[key]
@@ -304,7 +297,7 @@ def office(data, kind, instruction, plan):
         return output.getvalue(), len(changes)
 
 
-def pdf_document(data, instruction, plan):
+def pdf_document(data, instruction, plan, confirmed):
     import pymupdf as pdf
     pdf.TOOLS.set_small_glyph_heights(True)
     blocks = Blocks()
@@ -312,12 +305,7 @@ def pdf_document(data, instruction, plan):
         check(not doc.needs_pass and not doc.is_encrypted and doc.permissions & pdf.PDF_PERM_MODIFY,
               'PDF 已加密或限制修改，请提供可编辑版本。')
         check(doc.get_sigflags() <= 0, 'PDF 含签名字段，请提供未签名的副本。')
-        pages = list(range(len(doc)))
-        numbers = re.findall(r'第\s*(\d+)\s*页', instruction)
-        if len(numbers) == 1 and not re.search(r'全部|全文|所有|[到至\-~～、]\s*第?\d+\s*页', instruction):
-            pages = [int(numbers[0]) - 1]
-            check(0 <= pages[0] < len(doc), 'PDF 页码超出范围。')
-        check(len(pages) <= 100, 'PDF 超过 100 页，请明确指定需要修改的单页。')
+        pages = pdf_pages(instruction, len(doc))
         no_text = []
         for n in pages:
             page = doc[n]
@@ -338,6 +326,11 @@ def pdf_document(data, instruction, plan):
         if plan is None:
             return {'blocks': blocks.texts, 'noTextPages': no_text}
         changes = blocks.changes(plan, instruction)
+        check(all(blocks.targets[key][0] in pages for key in changes), '修改超出指定页码。')
+        exact = check_literal(blocks.texts, changes, instruction)
+        review = review_changes(blocks, changes, instruction)
+        if not exact and not confirmed:
+            return {'review': review, 'count': len(changes)}
         from wechat_pdf import apply, LayoutError
         try:
             return apply(doc, blocks, changes), len(changes)
@@ -350,9 +343,10 @@ def process(data, options):
     check(kind in ('docx', 'xlsx', 'pdf') and 0 < len(data) <= MAX_FILE, '请发送不超过 32 MiB 的 DOCX、XLSX 或文字版 PDF。')
     instruction = options['instruction']
     plan = options.get('edits')
+    confirmed = options.get('confirmed') is True
     if kind == 'pdf':
-        return pdf_document(data, instruction, plan)
-    return office(data, kind, instruction, plan)
+        return pdf_document(data, instruction, plan, confirmed)
+    return office(data, kind, instruction, plan, confirmed)
 
 
 def main():

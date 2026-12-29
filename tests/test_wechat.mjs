@@ -291,7 +291,7 @@ test('upgrade enables all features on selected folders without resuming or dropp
   assert.equal(status.bound, true);
   const expected = { ...stored, preferences: { chat: true, screen: true, inboxModel: true }, roots: state.roots };
   assert.deepEqual(JSON.parse(await readFile(path, 'utf8')), expected);
-  for (const op of ['permission', 'option']) {
+  for (const op of ['permission', 'option', 'test-folder']) {
     await assert.rejects(bot.command({ op, key: 'send', id: state.roots[0].id, enabled: false }), /未知/);
   }
   const after = await bot.command({ op: 'remove', id: stored.roots[0].id });
@@ -686,4 +686,167 @@ test('oversize, changed and interrupted transfers do not publish partial files',
   await assert.rejects(withChosen(roots[0], entry, signal, async body => {
     for await (const _ of body.read()) await truncate(file, 0);
   }), /变动/);
+});
+
+test('unacknowledged search, inbox and folder lists invalidate numbers across restart', async t => {
+  const { assistant, roots, send, state, files, inbox } = await fixture(t);
+  state.preferences.screen = true;
+  for (const name of ['甲.pdf', '乙.pdf', '样例1.pdf', '样例3.pdf'])
+    await writeFile(join(roots[0].path, name), name);
+  let disk;
+  assistant.save = async () => { disk = structuredClone(state); };
+  await send('查找 甲.pdf');
+  assert.equal(disk.selection[0].name, '甲.pdf');
+  const text = assistant.api.text;
+  assistant.api.text = async () => {
+    assert.deepEqual(disk.selection, []);
+    throw Error('timeout');
+  };
+  await assert.rejects(send('查找 乙.pdf'), /重新查找/);
+  const restarted = new Assistant({ state: disk, inbox, signal, api: assistant.api, log() {}, async save() {} });
+  for (const instruction of ['发送 1', '修改 1 改工期', '整理图纸 1', '复制 1 到 2', '截图 1'])
+    await assert.rejects(restarted.handle(message(instruction)), /重新查找/);
+  assert.equal(files.length, 0);
+  await assert.rejects(assistant.handle({ ...message(''), item_list: [
+    { type: 4, file_item: { file_name: '收件.pdf' } }] }), /重新查找/);
+  assert.deepEqual(state.selection, []);
+  assistant.api.text = text;
+  assistant.browser.capture = async (_, id, page) => pageImage(page);
+  await send('文件夹截图 1');
+  const upload = assistant.api.file;
+  assistant.api.file = async () => { throw Error('network'); };
+  await assert.rejects(send('下一页'), /未确认/);
+  await assert.rejects(send('打开第1个'), /重新查找/);
+  assert.deepEqual(disk.selection, []);
+  assistant.api.file = upload;
+  await send('查找 乙.pdf');
+  await send('发送 1');
+  assert.equal(files.at(-1).name, '乙.pdf');
+});
+
+test('offline roots do not block other roots or inbox and cannot trigger implicit sending', async t => {
+  const { assistant, roots, inbox, files, texts, send } = await fixture(t);
+  const old = roots[1].path;
+  roots[1].path = join(old, 'offline');
+  await writeFile(join(roots[0].path, '学校.pdf'), 'doc');
+  await writeFile(join(inbox.path, '收件.pdf'), 'doc');
+  assistant.planner = async () => ({ action: 'send', query: '学校', latest: true });
+  await send('帮我发最新的学校文件');
+  assert.equal(files.length, 0);
+  assert.match(texts.at(-1), /目录不可用.*\n.*学校.pdf/);
+  await send('发送 1');
+  await send('查找 收件');
+  assert.match(texts.at(-1), /目录不可用.*\n.*收件.pdf/);
+  await assert.rejects(send('查找 不存在'), /目录不可用/);
+  roots[1].path = old;
+  await send('帮我发最新的学校文件');
+  assert.deepEqual(files.map(f => f.name), ['学校.pdf', '学校.pdf']);
+});
+
+test('manual delivery completes the automatic round, retry only sends missing artifacts', async t => {
+  const { assistant, roots, state, files, send } = await fixture(t);
+  const paths = ['out.zip', 'out.csv'];
+  for (const name of paths) await writeFile(join(roots[0].path, name), name);
+  const job = { id: 'task', kind: 'drawings', status: 'completed', artifacts: paths };
+  assistant.backend = { getJob: async () => job, artifactPath: async (_, id, name) => join(roots[0].path, name) };
+  await assistant.track(job, [roots[0]], 'ctx');
+  await send('结果 1');
+  await assistant.tick();
+  assert.deepEqual(files.map(f => f.name), paths);
+  const upload = assistant.api.file;
+  assistant.api.file = async (...args) => {
+    if (args[2] === 'out.csv') throw Error('failed');
+    return upload(...args);
+  };
+  await send('结果 1');
+  assert.equal(state.tasks[0].watching, true);
+  assistant.api.file = upload;
+  state.tasks = structuredClone(state.tasks);
+  state.tasks[0].retry.at = 0;
+  await assistant.tick();
+  await assistant.tick();
+  assert.deepEqual(files.map(f => f.name), [...paths, ...paths]);
+  assert.equal(state.tasks[0].watching, false);
+});
+
+test('temporary read and notification failures back off, persist and recover separately', async t => {
+  const { assistant, roots, state, send, texts } = await fixture(t);
+  const job = { id: 'task', kind: 'drawings', status: 'running' };
+  let reads = 0;
+  assistant.backend = { getJob: async () => { reads++; throw Error('transient'); } };
+  await assistant.track(job, [roots[0]], 'ctx');
+  await assistant.tick();
+  await assistant.tick();
+  assert.equal(reads, 1);
+  state.tasks = structuredClone(state.tasks);
+  const task = state.tasks[0];
+  assert.equal(task.watching, true);
+  assert.equal(task.retry.phase, 'read');
+  assistant.backend.getJob = async () => job;
+  await send('进度 1');
+  assert.equal(task.retry, undefined);
+  job.status = 'completed';
+  const text = assistant.api.text;
+  assistant.api.text = async () => { throw Error('offline'); };
+  await assistant.tick();
+  assert.equal(task.retry.phase, 'delivery');
+  assert.equal(task.watching, true);
+  assistant.api.text = text;
+  task.retry.at = 0;
+  await assistant.tick();
+  assert.match(texts.at(-1), /已完成/);
+  assert.equal(task.watching, false);
+  task.watching = true;
+  assistant.backend.getJob = async () => { throw Object.assign(Error(), { code: 'ENOENT' }); };
+  for (let i = 0; i < 3; i++) {
+    await assistant.tick();
+    task.retry.at = 0;
+  }
+  assert.equal(task.watching, false);
+  assert.match(task.label, /找不到/);
+  task.watching = true;
+  roots[0].send = false;
+  await assistant.tick();
+  assert.equal(task.watching, false);
+});
+
+test('service persists invalid numbering on a failed reply and rejects stale pre-upgrade selections', async t => {
+  const { state, dir, roots, assistant, files, texts } = await fixture(t);
+  await mkdir(dir);
+  const path = join(dir, 'state.json');
+  for (const name of ['甲.pdf', '乙.pdf']) await writeFile(join(roots[0].path, name), name);
+  const selection = [await locate(roots[0], '乙.pdf')];
+  await writeFile(path, JSON.stringify({ ...state, account: { ...account, bucket: 'test' }, selection, events: [], seen: [] }));
+  const run = async (commands, cursor) => {
+    let sent = false;
+    const transport = signal => ({ ...assistant.api,
+      text: async (_, context, text) => {
+        if (text.includes('乙.pdf')) throw Error('network');
+        texts.push(text);
+      },
+      updates: async () => {
+        if (sent) return delay(15000, {}, { signal });
+        sent = true;
+        return { msgs: commands.map((cmd, i) => ({ ...message(cmd), message_id: cursor + i })), get_updates_buf: cursor };
+      },
+    });
+    const bot = service({}, { dir, transport });
+    try {
+      for (let i = 0; i < 100; i++) {
+        const saved = JSON.parse(await readFile(path, 'utf8'));
+        if (saved.cursor === cursor) return saved;
+        await delay(25);
+      }
+      assert.fail('No cursor saved');
+    } finally { bot.close(); }
+  };
+  const saved = await run(['发送 1', '查找 甲.pdf', '查找 乙.pdf', '发送 1'], 'one');
+  assert.ok(texts.some(text => text.includes('甲.pdf')));
+  assert.deepEqual(saved.selection, []);
+  assert.equal(saved.selectionUncertain, true);
+  await run(['发送 1', '修改 1 校名', '整理图纸 1'], 'two');
+  assert.equal(files.length, 0);
+  assert.match(texts.at(-1), /重新查找/);
+  await run(['查找 甲.pdf', '发送 1'], 'three');
+  assert.deepEqual(files.map(f => f.name), ['甲.pdf']);
 });

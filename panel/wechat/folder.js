@@ -1,8 +1,7 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { basename, join, relative } from 'node:path';
-import { tmpdir } from 'node:os';
-import { lstat, realpath, mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { lstat, realpath } from 'node:fs/promises';
 import { workspace } from '../jobs.js';
 import { checkRoot, locate } from './files.js';
 import { Notice } from './ilink.js';
@@ -45,40 +44,6 @@ export async function nativePage(path, windowId, page, signal) {
   } catch (error) {
     signal.throwIfAborted();
     return { error: error.code === 'ENOENT' ? 'unavailable' : 'capture' };
-  }
-}
-
-// Exercise the actual window helper locally. Never use a user's project
-// or call the WeChat transport for this permission check.
-export async function testFolderWindow() {
-  const path = await mkdtemp(join(await realpath(tmpdir()), 'XiaoX-'));
-  try {
-    const names = Array.from({ length: 80 }, (_, i) => '示例文件-' + String(i + 1).padStart(3, '0') + '.txt');
-    await Promise.all(names.map(name => writeFile(join(path, name), '', { flag: 'wx' })));
-    const root = { id: 'sample', path, send: true };
-    const seen = new Set();
-    const owner = {
-      root: () => root, state: { roots: [root], preferences: { screen: true } },
-      signal: AbortSignal.timeout(55000), send() {}, text() {}, log() {},
-      listing() { throw new Notice('无法截取测试文件夹。'); },
-    };
-    const browser = new FolderBrowser(owner, async (...args) => {
-      const shot = await nativePage(...args);
-      if (shot.error) throw new Notice((reasons[shot.error] || reasons.window) + '。');
-      return shot;
-    });
-    await browser.command({ action: 'folder', root: 1 }, 'local', '');
-    const { pages } = browser.current;
-    if (pages < 2 || pages > names.length) throw new Notice('测试窗口可见行数异常，请调整窗口大小。');
-    for (let page = 1; page <= pages; page++) {
-      if (page > 1) await browser.command({ action: 'turn', delta: 1 }, 'local', '');
-      for (const item of owner.state.selection) if (item) seen.add(item.name);
-    }
-    await browser.command({ action: 'turn', delta: -1 }, 'local', '');
-    if (names.some(name => !seen.has(name))) throw new Notice('示例文件没有全部截到，请检查窗口的排序和分组。');
-    return '本机测试通过，' + pages + ' 页已覆盖全部 80 个示例文件，上翻正常。未发送到微信。';
-  } finally {
-    await rm(path, { recursive: true, force: true });
   }
 }
 
@@ -186,6 +151,7 @@ export class FolderBrowser {
     if (a.state.preferences.screen && !current.fallback) {
       result = await this.capture(folder.path, current.window ?? 0, page, a.signal);
     }
+    let view, files, png;
     if (result.error) {
       if (result.error === 'range' || result.error === 'changed' || current.window || current.parents.length)
         throw new Notice((reasons[result.error] || reasons.window) + '。可改发“列表截图”。');
@@ -196,7 +162,9 @@ export class FolderBrowser {
       }
       const listing = await a.listing({ root: a.state.roots.indexOf(root) + 1, page, direct: true }, context, '');
       if (!listing) return;
-      this.current = { ...current, fallback: true, page, pages: listing.pages, entries: a.state.selection, version };
+      files = listing.entries;
+      png = listing.image;
+      view = { ...current, fallback: true, page, pages: listing.pages, entries: files, version };
     } else {
       const { first, last, count, pages, names, window } = result;
       if (![first, last, count, pages, window].every(Number.isSafeInteger) || window <= 0 ||
@@ -218,18 +186,23 @@ export class FolderBrowser {
       const entries = await selectedRows(folder, names);
       if (await fingerprint(root) !== before || await fingerprint(folder) !== version || !a.root(root.id).send ||
           !a.state.preferences.screen) throw new Notice(reasons.changed);
-      await a.send(context, '文件夹截图_' + page + '.png', image, true);
-      this.current = { ...current, first, last, count, page, pages, names, entries, window, version };
-      a.state.selection = entries.map(e => e && !e.folder ? { ...e, name: join(relative(root.path, current.path), e.name) } : null);
+      files = entries.map(e => e && !e.folder ? { ...e, name: join(relative(root.path, current.path), e.name) } : null);
+      png = image;
+      view = { ...current, first, last, count, page, pages, names, entries, window, version };
     }
-    const view = this.current;
     const remaining = view.page < view.pages;
     const range = view.fallback ? '列表图片' : view.count ? '第 ' + view.first + '～' + view.last + ' 项，共 ' + view.count + ' 项' : '空文件夹';
+    let caption;
     if (!all || !remaining || !this.sending) {
       const tip = all ? (remaining ? '正在发送剩余页，回复“停止截图”可中止。' : '已发到最后一页。')
         : [page > 1 ? '上一页' : '', remaining ? '下一页 / 全部截图' : '已到末页', view.parents.length ? '返回上一级' : ''].filter(Boolean).join(' · ');
-      await a.text(context, basename(folder.path) + ' · 第 ' + page + '/' + view.pages + ' 页 · ' + range + '\n' + tip);
+      caption = basename(folder.path) + ' · 第 ' + page + '/' + view.pages + ' 页 · ' + range + '\n' + tip;
     }
+    await a.publish(files, async () => {
+      await a.send(context, view.fallback ? '文件列表.png' : '文件夹截图_' + page + '.png', png, true);
+      if (caption) await a.text(context, caption);
+    });
+    this.current = view;
     if (all && remaining) this.series = context;
     this.sending = !!this.series;
   }

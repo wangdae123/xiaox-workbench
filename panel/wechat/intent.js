@@ -20,7 +20,7 @@ const topics = [
     '先发 DOCX、XLSX 或文字版 PDF。',
     '修改 1 把工期改成 45 天',
     '继续修改 把工期改成 60 天',
-    'DeepSeek 修改后发回副本，保留原件。',
+    '自由改写先确认差异，原件保留。',
   ]],
   ['文件管理', '查找、发送、复制', [
     '查找 教学楼　按关键词找文件',
@@ -90,7 +90,7 @@ export function command(text, inMenu = false) {
   if (edit && !/^(?:修改|编辑)(?:权限|设置|授权|文件夹)/u.test(text)) {
     const instruction = text.startsWith('润色') || text.startsWith('校对') || text.startsWith('改写')
       ? text.slice(0, 2) + ' ' + edit[2] : edit[2];
-    return { action: 'edit', index: edit[1] ? Number(edit[1]) : undefined, instruction: instruction.trim() };
+    return { action: 'edit', ...(text.startsWith('继续修改') ? { resume: true } : {}), index: edit[1] ? Number(edit[1]) : undefined, instruction: instruction.trim() };
   }
   // A page or cell address is never a file number. Let the editing call
   // interpret clear requests directly, without a second routing model call.
