@@ -726,7 +726,7 @@ test('微信助手 is reachable without enabling the Mac lookup feature', async 
   assert.ok(render().some(n => n.type === 'h1' && n.children.includes('微信助手')));
 });
 
-test('导出日志 stays available during processing on a task page and needs only one click', async () => {
+test('导出日志和更新只在首页显示，任务运行时仍可一键导出', async () => {
   const { renderWorkbench } = await loadClientAndInvoke({ scriptUrl: 'file:///tmp/work/panel/client.js', remote: {} });
   function find(node, match) {
     if (node && match(node)) return node;
@@ -737,20 +737,30 @@ test('导出日志 stays available during processing on a task page and needs on
   }
   const calls = [];
   const invoke = async params => {
+    if (params.action === 'overview') return { history: [], current: {}, drawingBatches: [], running: true };
     calls.push(params.action);
     return { folder: '桌面', shown: true };
   };
-  const page = renderWorkbench(invoke);
-  find(page, n => n.type === 'button' && n.children.includes('设备清单')).props.onClick();
-  const controls = find(renderWorkbench(invoke), n => n.type?.name === 'WorkbenchUpdate');
-  assert.equal(controls.props.home, false);
+  const navigate = label => find(renderWorkbench(invoke), n => n.type === 'button' && n.children.includes(label)).props.onClick();
+  const controls = () => find(renderWorkbench(invoke), n => n.type?.name === 'WorkbenchUpdate');
   const render = () => {
-    renderWorkbench(invoke);
-    return controls.type({ ...controls.props, disabled: true });
+    const area = controls();
+    return area.type(area.props);
   };
-  const button = find(render(), n => n.type === 'button' && n.props.title?.includes('48'));
+  navigate('批次记录');
+  await navigate('刷新');
+  navigate('首页');
+  const button = find(render(), n => n.type === 'button' && n.children[0]?.children?.includes('导出日志'));
+  const update = find(render(), n => n.type === 'button' && n.children[0]?.children?.includes('更新'));
+  assert.equal(update.props.disabled, true);
   assert.equal(button.props.disabled, false);
   await button.props.onClick();
   assert.deepEqual(calls, ['export-logs']);
-  assert.ok(find(render(), n => n.props?.role === 'status' && n.children[0]?.includes('已导出到桌面')));
+  assert.ok(find(render(), n => n.props?.role === 'status' && n.children[0] === '已导出到桌面，请将选中的文件发给开发者。'));
+  for (const label of ['图纸整理', '设备清单', '图纸查找', '批次记录', '文件管理', '微信助手']) {
+    navigate(label);
+    assert.equal(controls(), undefined, label);
+  }
+  navigate('首页');
+  assert.ok(controls());
 });

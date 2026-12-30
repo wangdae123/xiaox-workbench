@@ -1112,7 +1112,7 @@ window.__ModuleLoader__.load({
               dateTime.format(new Date(item.time)) + '　' + item.text)))) : null);
     }
 
-    function WorkbenchUpdate({ invoke, isOpen, disabled, home }) {
+    function WorkbenchUpdate({ invoke, isOpen, disabled }) {
       const [exporting, setExporting] = useState(false);
       const [message, setMessage] = useState('');
       async function exportLogs() {
@@ -1131,7 +1131,7 @@ window.__ModuleLoader__.load({
       const updating = phase === 'checking' || phase === 'installing';
       const shouldCheck = status === null || updating;
       useEffect(() => {
-        if (!isOpen || (!home && !updating) || !shouldCheck) return;
+        if (!isOpen || !shouldCheck) return;
         let stopped = false;
         let timer;
         async function check() {
@@ -1146,7 +1146,7 @@ window.__ModuleLoader__.load({
         }
         timer = setTimeout(check, 350);
         return () => { stopped = true; clearTimeout(timer); };
-      }, [invoke, isOpen, shouldCheck, home, updating]);
+      }, [invoke, isOpen, shouldCheck]);
 
       async function update() {
         setStatus({ version: status?.version, phase: 'requesting', message: '正在检查 GitHub 更新…' });
@@ -1158,12 +1158,12 @@ window.__ModuleLoader__.load({
         button(h(React.Fragment, null, icon('download', 15), exporting ? '正在导出…' : '导出日志'), exportLogs, {
           disabled: exporting, title: '导出最近 48 小时的诊断日志',
         }),
-        home ? button(h(React.Fragment, null, icon('update', 15), '更新'), update, {
+        button(h(React.Fragment, null, icon('update', 15), '更新'), update, {
           disabled: disabled || updating || phase === 'requesting' || phase === 'restart',
-        }) : null,
+        }),
         message ? h('p', { role: 'status' }, message) : null,
-        home && status?.version ? h('p', null, `当前版本 v${status.version}`) : null,
-        home ? h('p', { role: 'status' }, status?.message || null) : null);
+        status?.version ? h('p', null, `当前版本 v${status.version}`) : null,
+        h('p', { role: 'status' }, status?.message || null));
     }
 
     function Workbench({ invoke, toNative, isOpen, theme, changeTheme }) {
@@ -1506,7 +1506,7 @@ window.__ModuleLoader__.load({
             Object.entries(navigation).filter(([key]) => key !== 'lookup' || lookupEnabled).map(([key, label]) => h('button', {
             key, type: 'button', 'aria-current': page === key ? 'page' : undefined, disabled: deletingFiles, onClick: () => navigate(key),
           }, icon(key, 18), label))),
-          h(WorkbenchUpdate, { invoke, isOpen, home: page === 'home', disabled: busy || running || deletingFiles || workspaceMissing })),
+          page === 'home' ? h(WorkbenchUpdate, { invoke, isOpen, disabled: busy || running || deletingFiles || workspaceMissing }) : null),
         h('div', { className: 'fc-main' }, h('div', { className: 'fc-topbar', 'data-window-drag': true },
           h('label', { className: 'fc-theme', title: '切换界面配色' },
             icon('palette', 16), h('select', { 'aria-label': '切换界面配色', value: theme, onChange: event => changeTheme(event.target.value) },
