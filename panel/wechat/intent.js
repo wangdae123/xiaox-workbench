@@ -1,3 +1,4 @@
+import { logEvent } from '../diagnostics.js';
 import { Notice } from './ilink.js';
 
 const topics = [
@@ -154,8 +155,14 @@ const prompt = [
 
 // A one-shot DSH request with no inherited terminal, file or agent tools.
 export async function deepSeekJSON(ctx, system, input, signal, { maxTokens = 1600, timeout = 45000 } = {}) {
+  const started = Date.now();
+  let attempt = 0;
+  function result(value, reason) {
+    logEvent('wechat-ai', { ok: !!value, attempt, ms: Date.now() - started, reason });
+    return value;
+  }
   const llm = ctx?.get?.('llm');
-  if (!llm) return null;
+  if (!llm) return result(null, 'unavailable');
   for (const provider of ['deepseek-account', 'deepseek-official']) {
     try {
       signal.throwIfAborted();
@@ -164,18 +171,19 @@ export async function deepSeekJSON(ctx, system, input, signal, { maxTokens = 160
       if (!model) continue;
       const messages = [{ role: 'user', content: [{ type: 'text', text: JSON.stringify(input) }] }];
       let response = '';
+      attempt++;
       for await (const part of llm.stream({ provider, model, messages, system, maxTokens,
         signal: AbortSignal.any([signal, AbortSignal.timeout(timeout)]) })) {
         if (part.type === 'text-delta') response += part.text;
-        if (part.type === 'finish' && ['length', 'max_tokens', 'error'].includes(part.reason)) return null;
-        if (response.length > 150000) return null;
+        if (part.type === 'finish' && ['length', 'max_tokens', 'error'].includes(part.reason)) return result(null, 'rejected');
+        if (response.length > 150000) return result(null, 'format');
       }
       if (!response) continue;
-      try { return JSON.parse(response.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gu, '')); }
-      catch { return null; }
+      try { return result(JSON.parse(response.trim().replace(/^\x60{3}(?:json)?\s*|\s*\x60{3}$/gu, ''))); }
+      catch { return result(null, 'format'); }
     } catch { signal.throwIfAborted(); }
   }
-  return null;
+  return result(null, 'unavailable');
 }
 
 export async function interpret(ctx, text, context, signal) {

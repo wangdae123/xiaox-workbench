@@ -192,6 +192,7 @@ window.__ModuleLoader__.load({
         width:100%; color:var(--fc-rail-fg,var(--fc-fg)); background:transparent;
         border-color:var(--fc-rail-line,var(--fc-border));
       }
+      .fc-update .fc-btn + .fc-btn { margin-top:6px; }
       .fc-update .fc-btn:hover:not(:disabled) { background:var(--fc-rail-hover,var(--fc-hover)); }
       .fc .fc-update p { font-size:12px; overflow-wrap:anywhere; color:var(--fc-rail-muted,var(--fc-muted)); }
       .fc .fc-update p:not(:empty) { margin:6px 2px 0; max-height:7em; overflow:auto; }
@@ -675,7 +676,31 @@ window.__ModuleLoader__.load({
         }
         return unwrap(await ctx.remote.commands.execute(sessionId, `/firecheck ${input}`, []));
       }
+      // Buffer only UI event names, so a failed command transport leaves a trace
+      // on the next successful request without issuing a second command per click.
+      const events = [];
+      function track(event, { action, kind, page }) {
+        events.push({ event, action, kind, page, time: Date.now() });
+        if (events.length > 50) events.shift();
+      }
       const invoke = async params => {
+        const quiet = ['overview', 'phase', 'list', 'update-status'].includes(params.action)
+          || (params.action === 'wechat' && params.op === 'status');
+        if (!quiet) track('click', params);
+        const pending = events.splice(0);
+        try {
+          return await request(pending.length ? { ...params, clientEvents: pending } : params);
+        } catch (error) {
+          if (!error.backend) {
+            events.unshift(...pending);
+            events.splice(0, Math.max(0, events.length - 50));
+            track('client-error', params);
+          }
+          throw error;
+        }
+      };
+      invoke.track = track;
+      async function request(params) {
         const updating = params.action === 'update' || params.action === 'update-status';
         let sessionId = await getSession();
         let execution = await execute(sessionId, params, updating);
@@ -695,7 +720,7 @@ window.__ModuleLoader__.load({
           if (updating && /^未知的小X操作。?$/u.test(execution.result.text)) {
             return { phase: 'restart', message: 'DSH 仍在使用旧版小X。请完全退出 DSH，再重新打开。' };
           }
-          throw Error(execution.result.text);
+          throw Object.assign(Error(execution.result.text), { backend: true });
         }
         return JSON.parse(execution.result.text);
       };
@@ -1087,13 +1112,26 @@ window.__ModuleLoader__.load({
               dateTime.format(new Date(item.time)) + '　' + item.text)))) : null);
     }
 
-    function WorkbenchUpdate({ invoke, isOpen, disabled }) {
+    function WorkbenchUpdate({ invoke, isOpen, disabled, home }) {
+      const [exporting, setExporting] = useState(false);
+      const [message, setMessage] = useState('');
+      async function exportLogs() {
+        setExporting(true);
+        setMessage('');
+        try {
+          const { folder, shown, name } = await invoke({ action: 'export-logs' });
+          setMessage(shown ? '已导出到' + folder + '，请将选中的文件发给开发者。'
+            : '请将' + folder + '中的「' + name + '」发给开发者。');
+        } catch (error) {
+          setMessage('导出失败。' + error.message);
+        } finally { setExporting(false); }
+      }
       const [status, setStatus] = useState(null);
       const phase = status?.phase;
       const updating = phase === 'checking' || phase === 'installing';
       const shouldCheck = status === null || updating;
       useEffect(() => {
-        if (!isOpen || !shouldCheck) return;
+        if (!isOpen || (!home && !updating) || !shouldCheck) return;
         let stopped = false;
         let timer;
         async function check() {
@@ -1108,7 +1146,7 @@ window.__ModuleLoader__.load({
         }
         timer = setTimeout(check, 350);
         return () => { stopped = true; clearTimeout(timer); };
-      }, [invoke, isOpen, shouldCheck]);
+      }, [invoke, isOpen, shouldCheck, home, updating]);
 
       async function update() {
         setStatus({ version: status?.version, phase: 'requesting', message: '正在检查 GitHub 更新…' });
@@ -1117,11 +1155,15 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', { className: 'fc-update' },
-        button(h(React.Fragment, null, icon('update', 15), '更新'), update, {
-          disabled: disabled || updating || phase === 'requesting' || phase === 'restart',
+        button(h(React.Fragment, null, icon('download', 15), exporting ? '正在导出…' : '导出日志'), exportLogs, {
+          disabled: exporting, title: '导出最近 48 小时的诊断日志',
         }),
-        status?.version ? h('p', null, `当前版本 v${status.version}`) : null,
-        h('p', { role: 'status' }, status?.message || null));
+        home ? button(h(React.Fragment, null, icon('update', 15), '更新'), update, {
+          disabled: disabled || updating || phase === 'requesting' || phase === 'restart',
+        }) : null,
+        message ? h('p', { role: 'status' }, message) : null,
+        home && status?.version ? h('p', null, `当前版本 v${status.version}`) : null,
+        home ? h('p', { role: 'status' }, status?.message || null) : null);
     }
 
     function Workbench({ invoke, toNative, isOpen, theme, changeTheme }) {
@@ -1241,21 +1283,26 @@ window.__ModuleLoader__.load({
         setClassifications(previous => ({ ...previous, [batchId]: { ...previous[batchId], [row]: value } }));
       }
       function navigate(next) {
+        invoke.track?.('navigation', { page: next });
         setPage(next); setDrag(false); setError(''); setNotice('');
       }
       function addFiles(raw) {
         if (busy) return;
         const chosen = Array.from(raw);
         if (!chosen.length) return;
-        if (!window.__DSH_HOST_PATHS__?.pathFor) { setError('选取本机文件需要 DeepSeek Harness 桌面版。'); return; }
+        function invalid(message) {
+          invoke.track?.('client-error', { page, action: 'start' });
+          setError(message);
+        }
+        if (!window.__DSH_HOST_PATHS__?.pathFor) { invalid('选取本机文件需要 DeepSeek Harness 桌面版。'); return; }
         const allowed = new Set(operation.accept.split(','));
         const items = [];
         for (const file of chosen) {
           const dot = file.name.lastIndexOf('.');
           const extension = dot > 0 ? file.name.slice(dot).toLowerCase() : '';
-          if (!allowed.has(extension)) { setError(`此工作流不支持 ${file.name}。`); return; }
+          if (!allowed.has(extension)) { invalid(`此工作流不支持 ${file.name}。`); return; }
           const path = window.__DSH_HOST_PATHS__.pathFor(file);
-          if (!path) { setError('请选择磁盘上的文件。'); return; }
+          if (!path) { invalid('请选择磁盘上的文件。'); return; }
           items.push({ name: file.name, path, bytes: file.size });
         }
         const list = [...new Map([...files, ...items].map(file => [file.path, file])).values()];
@@ -1459,7 +1506,7 @@ window.__ModuleLoader__.load({
             Object.entries(navigation).filter(([key]) => key !== 'lookup' || lookupEnabled).map(([key, label]) => h('button', {
             key, type: 'button', 'aria-current': page === key ? 'page' : undefined, disabled: deletingFiles, onClick: () => navigate(key),
           }, icon(key, 18), label))),
-          page === 'home' ? h(WorkbenchUpdate, { invoke, isOpen, disabled: busy || running || deletingFiles || workspaceMissing }) : null),
+          h(WorkbenchUpdate, { invoke, isOpen, home: page === 'home', disabled: busy || running || deletingFiles || workspaceMissing })),
         h('div', { className: 'fc-main' }, h('div', { className: 'fc-topbar', 'data-window-drag': true },
           h('label', { className: 'fc-theme', title: '切换界面配色' },
             icon('palette', 16), h('select', { 'aria-label': '切换界面配色', value: theme, onChange: event => changeTheme(event.target.value) },

@@ -1,3 +1,4 @@
+import { errorFacts, logEvent } from './diagnostics.js';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { constants, existsSync } from 'node:fs';
@@ -105,20 +106,33 @@ async function stage(dir, group, inputs, stageInput) {
   }
 }
 
-function startWorker(dir, operation, options, readVision) {
+function startWorker(dir, operation, options, readVision, trace) {
   return new Promise((done, reject) => {
     const child = spawn(runtime, ['-B', workbench, dir, operation], {
       cwd: workspace,
-      env: { ...workerEnv, FIRECHECK_VISION_PIPE: readVision ? '1' : '' },
+      env: { ...workerEnv, XIAOX_DIAGNOSTICS: '1', FIRECHECK_VISION_PIPE: readVision ? '1' : '' },
       windowsHide: true,
       stdio: ['pipe', readVision ? 'pipe' : 'ignore', 'pipe'],
     });
     running.get(dir).worker = child;
     let message = '';
-    child.stderr.on('data', buffer => { message = (message + String(buffer)).slice(-3500); });
+    let outcome = { status: 'failed' };
+    const errors = createInterface({ input: child.stderr });
+    errors.on('line', line => {
+      if (!line.startsWith('XIAOX_LOG ')) {
+        message = (message + line + '\n').slice(-3500);
+        return;
+      }
+      try {
+        const { event, ...facts } = JSON.parse(line.slice(10));
+        if (event === 'result') outcome = facts;
+        else logEvent(event, { ...facts, ...trace });
+      } catch { /* Ignore damaged telemetry, preserve worker output. */ }
+    });
     child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
     child.once('error', reject);
-    child.once('close', code => code === 0 ? done() : reject(Error(message.trim() || '处理程序中断。')));
+    child.once('close', code => code === 0 ? done(outcome)
+      : reject(Object.assign(Error(message.trim() || '处理程序中断。'), { exit: code })));
     if (!readVision) {
       child.stdin.end(JSON.stringify(options));
       return;
@@ -131,8 +145,15 @@ function startWorker(dir, operation, options, readVision) {
       try {
         const request = JSON.parse(line);
         requestId = request.requestId;
-        result = await readVision(request, controller.signal);
-      } catch {
+        const context = { ...trace, request: randomUUID() };
+        const started = Date.now();
+        result = await readVision(request, controller.signal, context);
+        const reason = result.reason ?? '';
+        logEvent('vision', { ...context, ms: Date.now() - started, ok: !result.failed && !result.unavailable,
+          reason: /超时/u.test(reason) ? 'timeout' : /凭据|登录|密钥/u.test(reason) ? 'auth'
+            : /网络/u.test(reason) ? 'network' : result.unavailable ? 'unavailable' : result.failed ? 'rejected' : undefined });
+      } catch (error) {
+        logEvent('exception', { ...trace, ...errorFacts(error) });
         result = { unavailable: true };
       }
       if (requestId !== undefined) result = { ...result, requestId };
@@ -148,17 +169,28 @@ function queue(dir, state, operation, options, prepare, readVision, sourceDir) {
   const workerStatus = operation === 'export' ? 'exporting' : 'running';
   const ticket = { status: prepare ? 'copying' : workerStatus, sourceDir };
   running.set(dir, ticket);
+  const started = Date.now();
+  const trace = { job: state.id, kind: state.kind, operation, run: randomUUID(), mode: state.drawingMode };
+  logEvent('begin', { ...trace, files: state.files?.length });
+  if (prepare) state.files?.forEach(({ name, bytes }, i) => {
+    logEvent('input', { ...trace, index: i + 1, bytes, format: extname(name).slice(1).toLowerCase() });
+  });
   ticket.done = (async () => {
     try {
       if (prepare) await prepare();
       if (ticket.stopping) throw Error('插件已关闭，任务已停止。');
       await writeJob(dir, { ...state, status: workerStatus });
       ticket.status = workerStatus;
-      await startWorker(dir, operation, options, readVision);
+      logEvent('worker', { ...trace, ms: Date.now() - started });
+      const outcome = await startWorker(dir, operation, options, readVision, trace);
+      logEvent('finish', { ...outcome, ...trace, ms: Date.now() - started });
     } catch (error) {
+      logEvent('exception', { ...trace, ...errorFacts(error), exit: error.exit });
+      logEvent('finish', { ...trace, status: ticket.stopping ? 'stopped' : 'failed', ms: Date.now() - started });
       try {
         await writeJob(dir, { ...state, status: operation === 'export' ? 'preview' : 'failed', message: String(error.message) });
       } catch (writeError) {
+        logEvent('exception', { ...trace, ...errorFacts(writeError) });
         console.error('小X无法更新任务状态', writeError);
       }
     } finally {
@@ -173,7 +205,7 @@ export async function createJob({ kind, project, files, drawingMode = 'standard'
   const title = typeof project === 'string' ? project.trim() : '';
   if (!title || title.length > 100 || /^\.+$/u.test(title) || /[\x00-\x1f/\\]/u.test(title)) throw Error('请填写有效的项目名，长度不超过 100 字。');
   await access(runtime, constants.X_OK).catch(() => {
-    throw Error(`找不到小X的 Python 环境，请先运行 scripts/install-${windows ? 'windows.ps1' : 'macos.sh'}。`);
+    throw Object.assign(Error(`找不到小X的 Python 环境，请先运行 scripts/install-${windows ? 'windows.ps1' : 'macos.sh'}。`), { reason: 'missing-python' });
   });
   const group = groups[kind];
   const inputs = await fileInputs(files, group, allowExternal);

@@ -1,3 +1,4 @@
+import { logEvent } from './diagnostics.js';
 const endpoint = 'https://api.deepseek.com/anthropic/v1/messages';
 const fieldNames = {
   title: '图名。逐字读全，含轴线、楼层和所有并列图名。用「、」连接同一栏的多个图名',
@@ -126,7 +127,7 @@ export function createDrawingVision(ctx, send = fetch, {
     return { fields: {}, failed: true, reason };
   }
 
-  return async (request, signal) => {
+  return async (request, signal, trace) => {
     if (unavailable) return { unavailable: true, reason: unavailableReason };
     const { fields, images, requestId, targets, codes } = request;
     if (!Array.isArray(images) || !images.length || images.length > 2
@@ -165,6 +166,7 @@ export function createDrawingVision(ctx, send = fetch, {
     let accountRefreshChecked = false;
     let apiKeyRefreshChecked = false;
     let transientRetried = false;
+    let attempt = 0;
 
     for (;;) {
       if (signal?.aborted) return { unavailable: true, reason: '任务已中止' };
@@ -177,6 +179,8 @@ export function createDrawingVision(ctx, send = fetch, {
       }
       if (!auth) return trip('未检测到 DeepSeek 登录态或 API 密钥');
 
+      const started = Date.now();
+      attempt++;
       let response;
       let requestSignal;
       try {
@@ -189,9 +193,11 @@ export function createDrawingVision(ctx, send = fetch, {
           signal: requestSignal,
           body,
         });
+        logEvent('http', { ...trace, attempt, retry: attempt > 1, http: response.status, ms: Date.now() - started });
       } catch (error) {
         if (signal?.aborted) return { unavailable: true, reason: '任务已中止' };
         const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError' || requestSignal?.aborted;
+        logEvent(isTimeout ? 'timeout' : 'network', { ...trace, attempt, ms: Date.now() - started });
         const reason = isTimeout ? '请求超时' : '网络异常';
         if (!transientRetried) {
           transientRetried = true;
@@ -208,6 +214,7 @@ export function createDrawingVision(ctx, send = fetch, {
         } catch (error) {
           if (signal?.aborted) return { unavailable: true, reason: '任务已中止' };
           const isTimeout = error?.name === 'TimeoutError' || error?.name === 'AbortError' || requestSignal?.aborted;
+          logEvent(isTimeout ? 'timeout' : 'network', { ...trace, attempt, ms: Date.now() - started });
           const reason = isTimeout ? '响应读取超时' : error?.name === 'TypeError' ? '响应传输中断' : '响应格式异常';
           if (isTimeout || error?.name === 'TypeError') {
             if (!transientRetried) {

@@ -725,3 +725,32 @@ test('微信助手 is reachable without enabling the Mac lookup feature', async 
   assert.equal(page.props.invoke, invoke);
   assert.ok(render().some(n => n.type === 'h1' && n.children.includes('微信助手')));
 });
+
+test('导出日志 stays available during processing on a task page and needs only one click', async () => {
+  const { renderWorkbench } = await loadClientAndInvoke({ scriptUrl: 'file:///tmp/work/panel/client.js', remote: {} });
+  function find(node, match) {
+    if (node && match(node)) return node;
+    for (const child of Array.isArray(node) ? node : node?.children ?? []) {
+      const found = find(child, match);
+      if (found) return found;
+    }
+  }
+  const calls = [];
+  const invoke = async params => {
+    calls.push(params.action);
+    return { folder: '桌面', shown: true };
+  };
+  const page = renderWorkbench(invoke);
+  find(page, n => n.type === 'button' && n.children.includes('设备清单')).props.onClick();
+  const controls = find(renderWorkbench(invoke), n => n.type?.name === 'WorkbenchUpdate');
+  assert.equal(controls.props.home, false);
+  const render = () => {
+    renderWorkbench(invoke);
+    return controls.type({ ...controls.props, disabled: true });
+  };
+  const button = find(render(), n => n.type === 'button' && n.props.title?.includes('48'));
+  assert.equal(button.props.disabled, false);
+  await button.props.onClick();
+  assert.deepEqual(calls, ['export-logs']);
+  assert.ok(find(render(), n => n.props?.role === 'status' && n.children[0]?.includes('已导出到桌面')));
+});

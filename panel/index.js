@@ -1,3 +1,8 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { errorFacts, logEvent, startDiagnostics } from './diagnostics.js';
+import { exportLogs } from './log-export.js';
 import { service as wechatService } from './wechat/service.js';
 import { readFile, realpath, rename, writeFile } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
@@ -5,7 +10,7 @@ import { createDrawingVision, createLookupVision } from './drawing-vision.js';
 import { createUpdater } from './update.js';
 import {
   createJob, createLookup, downloadArtifact, exportJob, getJob, getPhase, hasActiveJobs, jobSources, listHistoricalFiles, listJobs,
-  openArtifact, openSource, retryDrawingJob, stopJobs, trashEmptyBatch, trashHistoricalFiles, workbenchOverview, workspace,
+  openArtifact, openSource, retryDrawingJob, stopJobs, runtime, trashEmptyBatch, trashHistoricalFiles, workbenchOverview, workspace,
 } from './jobs.js';
 
 export const inject = ['commands'];
@@ -31,6 +36,8 @@ async function syncRuntimeDescriptor() {
 
 async function handleCommand(ctx, { agent, rawInput }, wechat, updateOnly = false) {
   let workingOnFiles = false;
+  let trace;
+  const start = Date.now();
   try {
     if (rawInput.length > 500_000) throw Error('请求过长。');
     const args = rawInput.trim() ? JSON.parse(rawInput) : { action: updateOnly ? 'update-status' : 'list' };
@@ -42,6 +49,15 @@ async function handleCommand(ctx, { agent, rawInput }, wechat, updateOnly = fals
     if (!cwd || await realpath(cwd) !== await realpath(workspace)) {
       throw Error('小X 操作需要从 firecheck 工作区发起。');
     }
+    for (const item of Array.isArray(args.clientEvents) ? args.clientEvents.slice(-50) : []) {
+      if (['navigation', 'client-error', 'click'].includes(item?.event) && Number.isSafeInteger(item.time)) {
+        logEvent(item.event, { action: item.action, page: item.page, kind: item.kind }, item.time);
+      }
+    }
+    const quiet = ['overview', 'phase', 'list', 'update-status'].includes(args.action)
+      || (args.action === 'wechat' && args.op === 'status');
+    trace = { request: randomUUID(), action: args.action, op: args.op, kind: args.kind, job: args.action === 'wechat' ? undefined : args.id };
+    if (!quiet) logEvent('command', trace);
     if (fileOperations.has(args.action)) {
       updater.assertReady();
       workingOnFiles = true;
@@ -49,6 +65,7 @@ async function handleCommand(ctx, { agent, rawInput }, wechat, updateOnly = fals
     }
     let payload;
     switch (args.action) {
+      case 'export-logs': payload = await exportLogs(workspace, runtime, updater.status().version); break;
       case 'wechat': payload = await wechat.command(args); break;
       case 'update': payload = updater.start(); break;
       case 'update-status': payload = updater.status(); break;
@@ -69,8 +86,10 @@ async function handleCommand(ctx, { agent, rawInput }, wechat, updateOnly = fals
       case 'source': await openSource(args.id, args.index, args.kind); payload = { opened: true }; break;
       default: throw Error('未知的小X操作。');
     }
+    if (!quiet) logEvent('response', { ...trace, job: payload?.id ?? trace.job, ok: true, ms: Date.now() - start });
     return { kind: 'success', text: JSON.stringify(payload) };
   } catch (error) {
+    logEvent('exception', { ...trace, ...errorFacts(error), ms: Date.now() - start });
     return { kind: 'error', text: error instanceof Error ? error.message : String(error) };
   } finally {
     if (workingOnFiles) fileOperationsInFlight -= 1;
@@ -80,6 +99,8 @@ async function handleCommand(ctx, { agent, rawInput }, wechat, updateOnly = fals
 export function apply(ctx) {
   syncRuntimeDescriptor();
   ctx.effect(() => {
+    const folder = createHash('sha256').update(workspace).digest('hex').slice(0, 20);
+    const stopDiagnostics = startDiagnostics(join(homedir(), '.xiaox-logs', folder), updater.status().version);
     const wechat = wechatService(ctx, {
       guard: () => updater.assertReady(),
       active: delta => { fileOperationsInFlight += delta; },
@@ -103,6 +124,7 @@ export function apply(ctx) {
       unregisterUpdate();
       unregister();
       stopJobs();
+      stopDiagnostics();
     };
   }, '小X');
 }

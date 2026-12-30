@@ -13,12 +13,19 @@ from contextlib import ExitStack
 from dataclasses import asdict
 from pathlib import Path
 
+from diagnostic_events import emit, exception
+
 ROOT = Path(__file__).resolve().parents[1]
 PREVIEW_ROWS = 50
 PREVIEW_CACHE_VERSION = "v2"
 
 
 def write_state(job: Path, state: dict) -> None:
+    if isinstance(state.get("progress"), dict):
+        data = state["progress"]
+        emit("progress", **{key: data[key] for key in (
+            "index", "total", "completed", "cached", "reviewed", "fallback", "requests", "inflight", "limit", "hits"
+        ) if isinstance(data.get(key), int)})
     target = job / "job.json"
     temporary = target.with_suffix(".writing")
     temporary.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
@@ -229,9 +236,15 @@ def run(job: Path, operation: str, config: dict, *, read_vision=None) -> int:
         else:
             raise ValueError("无法识别该任务操作。")
     except Exception as exc:
+        exception(exc)
         message = str(exc) or type(exc).__name__
         result = {"status": "preview" if operation == "export" else "failed", "message": message}
     write_state(job, {**state, "message": "", **result})
+    failed = result["status"] == "failed" or (operation == "export" and result["status"] == "preview")
+    vision = result.get("vision", {})
+    emit("result", status="failed" if failed else result["status"], outputs=len(result.get("artifacts", [])),
+         failedPages=vision.get("failedPages", 0), failedRequests=vision.get("failedRequests", 0),
+         **result.get("counts", {}))
     return 0
 
 

@@ -9,12 +9,15 @@ import tempfile
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
+from time import monotonic
 from typing import Any
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 import xlrd
 from openpyxl import load_workbook
+
+from diagnostic_events import emit
 
 
 WORKSPACE = Path(__file__).resolve().parents[1]
@@ -144,10 +147,16 @@ def prepare_equipment_lists(
         raise RuntimeError("未找到可处理的设备清单文件。")
 
     preview = EquipmentPreview(rows=[], unknown=[], source_count=len(files))
-    for path in files:
+    for index, path in enumerate(files, 1):
+        start = monotonic()
+        before = len(preview.rows), len(preview.unknown), len(preview.review_notes)
+        emit("equipment", index=index, format=path.suffix.lower()[1:])
         for row in _extract_source_rows(path, preview.review_notes):
             mapped, notes = _map_row(row)
             preview.rows.append(mapped)
+            emit("classification", index=len(preview.rows), notes=len(notes),
+                 systemIndex=SYSTEM_OPTIONS.index(mapped[0]) + 1 if mapped[0] in SYSTEM_OPTIONS else 0,
+                 method="unknown" if not mapped[0] else "supplied" if _text(row.get("system")) == mapped[0] else "inferred")
             location = f"{path.name} [{row.get('_sheet_name', '')}] 第{row.get('_row_index', '')}行"
             preview.review_notes.extend(f"{location}：{note}" for note in notes)
             if not mapped[0]:
@@ -155,6 +164,8 @@ def prepare_equipment_lists(
                     "id": len(preview.rows), "name": mapped[1], "model": _text(row.get("model")),
                     "system_hint": _text(row.get("system")), "source": location,
                 })
+        emit("mapped", index=index, rows=len(preview.rows) - before[0], unknown=len(preview.unknown) - before[1],
+             notes=len(preview.review_notes) - before[2], ms=int((monotonic() - start) * 1000))
     return preview
 
 
@@ -179,7 +190,9 @@ def export_equipment_lists(
             name = f"{project}_设备清单{suffix}.xls"
             rows_tsv = staging / "rows.tsv"
             _write_tsv(rows_tsv, rows[start:start + MAX_TEMPLATE_ROWS])
+            emit("xls", index=part, total=count, selected=len(systems))
             _run_poi_writer(TEMPLATE, rows_tsv, staging / name)
+            emit("validate", index=part)
             _validate_output(staging / name)
             files.append(output / name)
         for path in files:

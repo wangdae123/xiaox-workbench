@@ -15,7 +15,9 @@ from datetime import datetime
 from pathlib import Path, PureWindowsPath
 from queue import Empty, Queue
 from threading import Thread
+from time import monotonic
 
+from diagnostic_events import drawing_method, emit, exception
 from pdf_reader import reader_command
 
 
@@ -2432,6 +2434,7 @@ class _TitleblockSession:
 def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
     command = reader_command()
     if not Path(command[-1]).is_file():
+        emit("reader", ok=False, reason="unavailable")
         return {}
     best: dict[str, str] = {}
     crop = path.parent / f".{path.name}.图签.png"
@@ -2496,7 +2499,8 @@ def _read_pdf_titleblock(path: Path, vision_reader=None) -> dict[str, str]:
                             title = _unlabeled_title_cell(cell_lines or lines)
                             if title:
                                 fields["title"] = title
-            except (OSError, ValueError, subprocess.TimeoutExpired):
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                exception(exc)
                 continue
             if _valid_titleblock_title(fields.get("title", "")):
                 if not best.get("title") or (weak_sideways_title and method not in _LOW_CONFIDENCE_OCR_METHODS) or (
@@ -3069,6 +3073,8 @@ def _execute_pending_batch(
 
     if read_titleblocks:
         for index, (archive, default_building, default_discipline, aliases, *_) in enumerate(source_infos):
+            emit("extract", index=index + 1, format=archive.suffix.lower()[1:])
+            started = monotonic()
             extracted = batch_dir / "extracted" / str(index)
             try:
                 if archive.suffix.lower() == ".pdf":
@@ -3077,6 +3083,7 @@ def _execute_pending_batch(
                 else:
                     _extract_archive_tree(archive, extracted)
             except Exception as exc:
+                exception(exc)
                 failed_inputs.append(archive)
                 rows.append({
                     "原始压缩包": archive.name, "原始文件名": archive.name,
@@ -3085,6 +3092,7 @@ def _execute_pending_batch(
                 })
                 continue
             files = sorted(path for path in extracted.rglob("*") if path.is_file())
+            emit("extracted", index=index + 1, files=len(files), ms=int((monotonic() - started) * 1000))
             prepared = extracted_sources[archive] = []
             split_errors = set()
             continuous_documents = {}
@@ -3111,7 +3119,7 @@ def _execute_pending_batch(
                             prepared.extend((page, member, number) for number, page in enumerate(pages, 1))
                             continue
                 prepared.append((path, member, 0))
-            for path, member, page_number in prepared:
+            for number, (path, member, page_number) in enumerate(prepared, 1):
                 original_name = Path(member).name
                 if path.suffix.lower() not in DRAWING_EXTS or _is_system_path(member) or _ignored_folder_reason(member):
                     continue
@@ -3127,6 +3135,7 @@ def _execute_pending_batch(
                     if fallback:
                         fallback_buildings.add(fallback)
                     continue
+                emit("recognize", index=number, total=len(prepared), pageNumber=page_number)
                 initial = prescreened.get(member, "")
                 if not initial and not page_number and member not in split_errors and member not in continuous_documents:
                     initial = _pdf_prescreen_reason(guess)
@@ -3363,6 +3372,7 @@ def _execute_pending_batch(
         ) or "待确认专业"
         record = pdf_records.get((zip_path, member_name, page_number))
         if record is not None and record.get("failure"):
+            emit("drawing", index=len(rows) + 1, pageNumber=page_number, status="failed", reason="invalid-file")
             rows.append({
                 "原始压缩包": zip_path.name, "原始路径": member_name, "原始文件名": original_name,
                 "判断项目名": project_name, "状态": "处理失败", "剔除关键词或待复核原因": record["failure"],
@@ -3506,6 +3516,9 @@ def _execute_pending_batch(
                         reason = ""
                         conflict_note = "识别图名与原名或本地图签存在删除冲突，已保守保留待复核"
                         break
+        emit("drawing", index=len(rows) + 1, pageNumber=page_number, discard=bool(reason),
+             method=drawing_method(base_row.get("命名依据", "")), reused=bool((record or {}).get("reused")),
+             conflict=bool(conflict_note), fallback=int(bool((record or {}).get("vision_failed"))))
         if reason:
             removed_count += 1
             rows.append({
@@ -3719,6 +3732,7 @@ def _execute_pending_batch(
         _cleanup_processing(batch_dir)
         raise ValueError(f"{review_count} 份图纸尚未通过核对，已保留原包及整理清单，未发送成品。")
     if organized_count > 0:
+        emit("package", organized=organized_count, excluded=removed_count)
         _zip_dir(organized_root, output_zip)
         output_zips = _split_oversized_zip(output_zip, project_name)
     else:

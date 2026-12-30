@@ -1,3 +1,4 @@
+import { errorFacts, logEvent } from '../diagnostics.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, readFile, readdir, rename, writeFile, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -41,6 +42,10 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
   guard = () => {}, active = () => {}, backend, capture, openFolder = openDirectory } = {}) {
   let state = initial();
   let status = 'offline';
+  function connection(next) {
+    if (next !== status) logEvent('connection', { status: next });
+    status = next;
+  }
   let screenAccess = null;
   let finderAccess = null;
   let qr = '';
@@ -64,7 +69,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
     controller = undefined;
     qr = '';
     pin = undefined;
-    status = next;
+    connection(next);
   }
   async function save() {
     try {
@@ -133,9 +138,13 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         await save();
         try {
           signal.throwIfAborted();
+          const start = Date.now();
+          logEvent('receive');
           await assistant.handle(message);
+          logEvent('handled', { ms: Date.now() - start });
         } catch (error) {
           signal.throwIfAborted();
+          logEvent('wechat-error', errorFacts(error));
           const text = error instanceof Notice ? error.message : '操作或回传未完成，请检查文件、网络或回复“任务”查询。';
           log(text);
           await assistant.text(message.context_token, text).catch(() => log('微信回复失败'));
@@ -153,13 +162,14 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         try {
           const response = await api.updates(state.account, state.cursor);
           signal.throwIfAborted();
-          status = 'online';
+          connection('online');
           await run(() => receive(response));
           misses = 0;
         } catch (error) {
           signal.throwIfAborted();
+          logEvent('wechat-error', errorFacts(error));
           if (error.expired) { stop('expired'); return; }
-          status = 'retry';
+          connection('retry');
           misses++;
         }
         await delay(misses ? Math.min(30000, 1000 * 2 ** Math.min(misses, 5)) : 400, null, { signal });
@@ -211,7 +221,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         throw error;
       }
       signal.throwIfAborted();
-      if (String(info.status).includes('need_verifycode')) { status = 'pin'; continue; }
+      if (String(info.status).includes('need_verifycode')) { connection('pin'); continue; }
       if (info.status === 'scaned_but_redirect' && info.redirect_host) host = 'https://' + info.redirect_host;
       if (info.status === 'confirmed') {
         if (!info.ilink_user_id || !info.ilink_bot_id || !info.bot_token) throw Error('Missing binding');
@@ -236,7 +246,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         });
       }
       if (['expired','verify_code_blocked','binded_redirect'].includes(info.status)) break;
-      status = info.status === 'wait' ? 'waiting' : 'scanned';
+      connection(info.status === 'wait' ? 'waiting' : 'scanned');
     }
     stop('expired');
   }
@@ -253,7 +263,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         state.selectionUncertain = true;
       }
       if (enableFeatures(state) || unverified) await save();
-      if (state.paused) status = 'paused';
+      if (state.paused) connection('paused');
       else start();
     } catch (error) {
       if (error.code !== 'ENOENT') { failed = true; stop('error'); }
@@ -278,7 +288,7 @@ export function service(ctx, { dir = storage, transport = link, picker = chooseD
         if (!result.qrcode || !result.qrcode_img_content || result.qrcode_img_content.length > 2500) throw Error('QR');
         qr = 'data:image/png;base64,' + (await preview({ qr: result.qrcode_img_content }, undefined, signal)).toString('base64');
         signal.throwIfAborted();
-        status = 'waiting';
+        connection('waiting');
         login(api, result.qrcode, signal).catch(() => { if (!signal.aborted) stop('error'); });
       } catch (error) {
         stop('error');

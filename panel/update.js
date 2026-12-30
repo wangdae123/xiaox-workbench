@@ -1,3 +1,5 @@
+import { errorFacts, logEvent } from './diagnostics.js';
+import { diskVersion } from './log-export.js';
 import { execFile } from 'node:child_process';
 import { existsSync, readFileSync } from 'node:fs';
 import { realpath, unlink, writeFile } from 'node:fs/promises';
@@ -53,7 +55,10 @@ export function createUpdater(workspace, { source = upstream, isBusy = () => fal
   let status = existsSync(marker)
     ? { version, phase: 'error', message: '上次更新的依赖还未安装完成，请重试。' }
     : { version, phase: 'idle', message: '' };
-  const setStatus = phase => { status = { version, phase, message: statusText[phase] }; };
+  const setStatus = (phase, facts) => {
+    status = { version, phase, message: statusText[phase] };
+    logEvent(phase, { version, ...facts });
+  };
   const updating = () => ['checking', 'installing'].includes(status.phase);
 
   async function install() {
@@ -145,10 +150,11 @@ export function createUpdater(workspace, { source = upstream, isBusy = () => fal
       throw error;
     }
     if (prepare) {
+      logEvent('dependencies', { version });
       await install();
       await unlink(marker);
     }
-    setStatus('restart');
+    setStatus('restart', { diskVersion: await diskVersion(workspace) });
   }
 
   return {
@@ -162,7 +168,10 @@ export function createUpdater(workspace, { source = upstream, isBusy = () => fal
       if (updating() || status.phase === 'restart') return status;
       if (isBusy()) throw Error('请等当前批次或文件操作结束后再更新。');
       setStatus('checking');
-      update().catch(error => { status = { version, phase: 'error', message: error.message }; });
+      update().catch(error => {
+        logEvent('update-error', { version, ...errorFacts(error) });
+        status = { version, phase: 'error', message: error.message };
+      });
       return status;
     },
   };

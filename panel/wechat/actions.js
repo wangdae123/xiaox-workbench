@@ -1,3 +1,4 @@
+import { logEvent } from '../diagnostics.js';
 import { basename, extname, join } from 'node:path';
 import { randomInt, randomUUID } from 'node:crypto';
 import * as jobs from '../jobs.js';
@@ -71,6 +72,7 @@ export class Assistant {
       if (!image || error instanceof Notice) throw error;
       throw new Notice('截图已生成，但微信未确认收到图片。请稍后重试，或检查电脑端的微信连接。');
     }
+    logEvent('sent', { bytes: bytes.length });
     this.log('已发送 · ' + name);
   }
 
@@ -141,6 +143,7 @@ export class Assistant {
       this.previous = text.slice(0, 200);
     }
     this.signal.throwIfAborted();
+    logEvent('intent', { intent: intent.action, local: !!local });
     if (intent.action !== 'confirm') this.pending = null;
     if (this.state.selectionUncertain && !intent.query &&
         ['send', 'edit', 'image', 'copy', 'drawings', 'equipment', 'enter'].includes(intent.action))
@@ -317,6 +320,7 @@ export class Assistant {
     // Keep active and pending classification tasks even beyond the history window.
     const recent = this.state.tasks.slice(-100);
     this.state.tasks = this.state.tasks.filter(t => t.watching || t.pendingReview || recent.includes(t));
+    logEvent('tracked', { job: job.id, kind: job.kind, index: task.no });
     this.log('任务 ' + task.no + ' · ' + job.project);
     await this.save();
     return this.text(context, '任务 ' + task.no + ' · ' + task.label + '\n回复“进度 ' + task.no + '”查询。');
