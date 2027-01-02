@@ -26,9 +26,12 @@ def listing_image(listing):
     if not 1 <= len(rows) <= 10:
         raise ValueError("列表行数无效")
     fonts = Path(os.environ.get("SystemRoot", "C:/Windows")) / "Fonts"
-    face = next(p for p in (Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
-                            Path("/System/Library/Fonts/STHeiti Light.ttc"),
-                            fonts / "msyh.ttc", fonts / "simhei.ttf", fonts / "simsun.ttc") if p.is_file())
+    candidates = (Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+                  Path("/System/Library/Fonts/STHeiti Light.ttc"),
+                  fonts / "msyh.ttc", fonts / "simhei.ttf", fonts / "simsun.ttc")
+    face = next((path for path in candidates if path.is_file()), None)
+    if face is None:
+        raise FileNotFoundError("无法生成文件列表截图，请先安装中文字体（如微软雅黑、黑体或宋体）。")
     heading, body, small = (ImageFont.truetype(str(face), size) for size in (44, 32, 25))
     image = Image.new("RGB", (1240, 264 + 128 * len(rows)), "white")
     canvas = ImageDraw.Draw(image)

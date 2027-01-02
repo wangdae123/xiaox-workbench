@@ -375,6 +375,12 @@ class DrawingLookupTest(unittest.TestCase):
         (folder / "job.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
         return {"manifest": str(folder / "清单.csv"), "archives": archives}, state
 
+    def test_unreadable_pdf_keeps_label_direction_without_room_geometry(self):
+        with patch("builtins.open", side_effect=PermissionError("locked")):
+            plan = plan_geometry("图纸.pdf", 1, {"ocr": [line("北↑")]})
+            self.assertEqual(plan, Plan(north=0))
+            self.assertIsNone(room_layout("图纸.pdf", 1))
+
     def test_north_requires_consistent_directions(self):
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)

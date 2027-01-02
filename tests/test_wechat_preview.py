@@ -1,9 +1,10 @@
 import io
+from pathlib import Path
 
 import pytest
 from PIL import Image
 
-from wechat_preview import preview
+from wechat_preview import listing_image, preview
 
 
 def test_pdf_crop_and_lookup_outline():
@@ -30,9 +31,14 @@ def test_image_region():
     assert bottom.getpixel((0, 0)) == (0, 0, 255)
 
 
+def test_listing_explains_missing_chinese_fonts(monkeypatch):
+    monkeypatch.setattr(Path, "is_file", lambda self: False)
+    with pytest.raises(FileNotFoundError, match="安装中文字体"):
+        listing_image({"rows": [{}]})
+
+
 def test_listing_uses_metadata_only(monkeypatch):
     import sys
-    from wechat_preview import listing_image
     if sys.platform not in ("darwin", "win32"):
         pytest.skip("Requires a system Chinese font")
     from PIL import ImageGrab

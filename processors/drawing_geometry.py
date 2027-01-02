@@ -105,7 +105,7 @@ def plan_geometry(path, number, data):
             page = document[number - 1]
             plan.width, plan.height = page.get_size()
             angles.extend(_north_vectors(page))
-    except (pdfium.PdfiumError, IndexError, ValueError):
+    except (OSError, pdfium.PdfiumError, IndexError, ValueError):
         pass
     if angles and all(abs((angle - angles[0] + 180) % 360 - 180) < 6 for angle in angles):
         plan.north = angles[0]
