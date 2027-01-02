@@ -2,12 +2,22 @@ import csv
 import json
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
 from pathlib import Path
 
 import processor
+
+
+def render_landscape_crops(args, **kwargs):
+    # The Windows reader has a longer command prefix than the Swift executable.
+    start = args.index("vision-batch") + 2
+    for mode, output in zip(args[start::2], args[start + 1::2], strict=True):
+        if mode not in {"vision-notice", "vision-right"}:
+            Path(output).write_bytes(b"\x89PNG\r\n\x1a\n" + mode.encode())
+    return subprocess.CompletedProcess(args, 0, b"", b"")
 
 
 class BuildingSeparationTests(unittest.TestCase):
@@ -566,7 +576,7 @@ class TitleblockProcessingTests(unittest.TestCase):
             self.assertEqual(fire["命名依据"], "本地OCR")
             self.assertEqual(fire["整理图号"], "XSS-02")
             self.assertFalse(fire["图签图号"])
-            self.assertEqual(rows["001.pdf"]["输出相对路径"], "其他图纸/图纸_001.pdf")
+            self.assertEqual(Path(rows["001.pdf"]["输出相对路径"]).as_posix(), "其他图纸/图纸_001.pdf")
             self.assertEqual(rows["坏文件.pdf"]["状态"], "处理失败")
             self.assertNotIn("(A2)二层平面.pdf", [call.args[0].name for call in reader.call_args_list])
 
@@ -858,8 +868,8 @@ class TitleblockProcessingTests(unittest.TestCase):
             page = Path(directory) / "1.pdf"
 
             def reader_command(args, **kwargs):
-                if len(args) == 4:
-                    Path(args[3]).touch()
+                if len(args) == len(processor.reader_command()) + 3:
+                    Path(args[-1]).touch()
                 return subprocess.CompletedProcess(args, 0, b"[]")
 
             def vision(image):
@@ -902,9 +912,9 @@ class TitleblockProcessingTests(unittest.TestCase):
             self.assertIn("配电平面图", rows["004.pdf"]["剔除关键词或待复核原因"])
             self.assertEqual(rows["005.pdf"]["状态"], "已整理")
             self.assertEqual(rows["006.pdf"]["剔除关键词或待复核原因"], "卫生")
-            self.assertTrue(rows["生活给排水平面图.pdf"]["输出相对路径"].startswith("一号楼/给排水/"))
+            self.assertTrue(Path(rows["生活给排水平面图.pdf"]["输出相对路径"]).as_posix().startswith("一号楼/给排水/"))
             self.assertEqual(rows["生活给排水平面图.pdf"]["图签图名"], "首层消防给水平面图")
-            self.assertTrue(rows["002.pdf"]["输出相对路径"].startswith("二号楼/给排水/"))
+            self.assertTrue(Path(rows["002.pdf"]["输出相对路径"]).as_posix().startswith("二号楼/给排水/"))
             self.assertEqual(rows["生活给排水系统图.pdf"]["输出文件名"], "生活给排水系统图.pdf")
             self.assertNotEqual(rows["生活给排水系统图.pdf"]["状态"], "已整理")
 
@@ -1097,16 +1107,6 @@ class TitleblockProcessingTests(unittest.TestCase):
 
         sent_rounds = []
 
-        def fake_run(args, **kwargs):
-            # Simulate landscape: write all except vision-notice and vision-right.
-            idx = 3
-            while idx + 1 < len(args):
-                mode, out = args[idx], Path(args[idx + 1])
-                idx += 2
-                if mode not in {"vision-notice", "vision-right"}:
-                    out.write_bytes(b"\x89PNG\r\n\x1a\n" + mode.encode())
-            return subprocess.CompletedProcess(args, 0, b"", b"")
-
         def fake_print(line, flush=False):
             payload = json.loads(line)
             sent_rounds.append([base64.b64decode(img)[8:].decode() for img in payload["images"]])
@@ -1114,7 +1114,7 @@ class TitleblockProcessingTests(unittest.TestCase):
         import base64
         pipe = drawing_vision.VisionPipe()
         replies = io.StringIO('{"fields":{}}\n{"fields":{"title":{"value":"一层平面图","evidence":"一层平面图"}}}\n')
-        with patch.object(drawing_vision.subprocess, "run", side_effect=fake_run), \
+        with patch.object(drawing_vision.subprocess, "run", side_effect=render_landscape_crops), \
              patch("builtins.print", side_effect=fake_print), \
              patch.object(drawing_vision.sys, "stdin", replies):
             result = pipe(Path("sheet.pdf"), ["title"])
@@ -1157,7 +1157,7 @@ class TitleblockProcessingTests(unittest.TestCase):
         seven_zip = shutil.which("7zz") or shutil.which("7z")
         bsdtar = shutil.which("bsdtar")
         if not seven_zip or not bsdtar:
-            self.skipTest("7zz and bsdtar required")
+            self.skipTest("7-Zip and bsdtar required")
         with tempfile.TemporaryDirectory() as directory:
             folder = Path(directory)
             sample = folder / "sample.pdf"
@@ -1178,6 +1178,9 @@ class TitleblockProcessingTests(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "100GB"):
                     processor._extract_archive_tree(archive, dest)
             self.assertFalse(dest.exists() and any(dest.rglob("*")))
+
+    def test_preflight_rejects_unreadable_archive_directory(self):
+        from unittest.mock import patch
 
         with patch.object(processor, "_external_archive_entries", return_value=None):
             with self.assertRaisesRegex(RuntimeError, "无法在解压前读取压缩包目录"):
@@ -1321,15 +1324,6 @@ class TitleblockProcessingTests(unittest.TestCase):
 
         sent_fields = []
 
-        def fake_run(args, **kwargs):
-            idx = 3
-            while idx + 1 < len(args):
-                mode, out = args[idx], Path(args[idx + 1])
-                idx += 2
-                if mode not in {"vision-notice", "vision-right"}:
-                    out.write_bytes(b"\x89PNG\r\n\x1a\n" + mode.encode())
-            return subprocess.CompletedProcess(args, 0, b"", b"")
-
         def fake_print(line, flush=False):
             sent_fields.append(json.loads(line)["fields"])
 
@@ -1338,7 +1332,7 @@ class TitleblockProcessingTests(unittest.TestCase):
             '{"fields":{"title":{"value":"首层平面图","evidence":"首层平面图"}}}\n'
             '{"fields":{"building":{"value":"2号楼","evidence":"2号楼"}}}\n'
         )
-        with patch.object(drawing_vision.subprocess, "run", side_effect=fake_run), \
+        with patch.object(drawing_vision.subprocess, "run", side_effect=render_landscape_crops), \
              patch("builtins.print", side_effect=fake_print), \
              patch.object(drawing_vision.sys, "stdin", replies):
             result = pipe(Path("sheet.pdf"), ["title", "building"])
@@ -1411,7 +1405,8 @@ class TitleblockProcessingTests(unittest.TestCase):
                 self.assertEqual(result2.removed_count, 0)
                 self.assertEqual(result2.organized_count, 2)
 
-    def test_source_preview_7z_exact_dotfile_and_literal_wildcard_extraction(self):
+    @unittest.skipIf(sys.platform == "win32", "Windows filenames cannot contain a literal '?'")
+    def test_source_preview_7z_literal_wildcard_extraction(self):
         from unittest.mock import patch
         import workbench
 
@@ -1424,31 +1419,25 @@ class TitleblockProcessingTests(unittest.TestCase):
             inbox.mkdir(parents=True)
             stage = job / "src"
             stage.mkdir()
-            (stage / ".plan.pdf").write_bytes(b"%PDF-HIDDEN")
-            (stage / "plan.pdf").write_bytes(b"%PDF-VISIBLE")
             (stage / "a?.pdf").write_bytes(b"%PDF-Q")
             (stage / "a1.pdf").write_bytes(b"X" * 500)
             arc = inbox / "edge.7z"
             subprocess.run(
-                [seven_zip, "a", "-spd", "--", str(arc), ".plan.pdf", "plan.pdf", "a?.pdf", "a1.pdf"],
+                [seven_zip, "a", "-spd", "--", str(arc), "a?.pdf", "a1.pdf"],
                 cwd=stage, stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=15,
             )
             (job / "job.json").write_text(json.dumps({
                 "reviewRows": [
-                    {"原始压缩包": "edge.7z", "原始文件名": "plan.pdf", "原始路径": "plan.pdf"},
                     {"原始压缩包": "edge.7z", "原始文件名": "a?.pdf", "原始路径": "a?.pdf"},
                 ],
             }), encoding="utf-8")
 
-            preview_plan = workbench.source_preview(job, 0)
-            self.assertEqual(preview_plan.read_bytes(), b"%PDF-VISIBLE")
-
             with patch.object(processor, "MAX_EXPANDED_BYTES", 50):
-                preview_q = workbench.source_preview(job, 1)
+                preview_q = workbench.source_preview(job, 0)
             self.assertEqual(preview_q.read_bytes(), b"%PDF-Q")
             self.assertFalse(any(p.name == "a1.pdf" for p in (job / "review").rglob("*")))
 
-    def test_source_preview_ignores_legacy_unversioned_cached_preview(self):
+    def test_source_preview_matches_exact_dotfile_name_and_ignores_legacy_cache(self):
         import workbench
 
         seven_zip = shutil.which("7zz") or shutil.which("7z")
@@ -1520,22 +1509,13 @@ class TitleblockProcessingTests(unittest.TestCase):
         from unittest.mock import patch
         import drawing_vision
 
-        def fake_run(args, **kwargs):
-            idx = 3
-            while idx + 1 < len(args):
-                mode, out = args[idx], Path(args[idx + 1])
-                idx += 2
-                if mode not in {"vision-notice", "vision-right"}:
-                    out.write_bytes(b"\x89PNG\r\n\x1a\n" + mode.encode())
-            return subprocess.CompletedProcess(args, 0, b"", b"")
-
         # Round 1 returns mismatched evidence -> must continue to Round 2!
         pipe = drawing_vision.VisionPipe()
         replies = io.StringIO(
             '{"fields":{"title":{"value":"错图名","evidence":"完全无关文字"}}}\n'
             '{"fields":{"title":{"value":"首层平面图","evidence":"首层平面图"}}}\n'
         )
-        with patch.object(drawing_vision.subprocess, "run", side_effect=fake_run), \
+        with patch.object(drawing_vision.subprocess, "run", side_effect=render_landscape_crops), \
              patch("builtins.print"), \
              patch.object(drawing_vision.sys, "stdin", replies):
             result = pipe(Path("sheet.pdf"), ["title"])
@@ -1549,7 +1529,7 @@ class TitleblockProcessingTests(unittest.TestCase):
             '{"fields":{},"failed":true,"reason":"HTTP 503"}\n'
             '{"fields":{},"failed":true,"reason":"HTTP 503"}\n'
         )
-        with patch.object(drawing_vision.subprocess, "run", side_effect=fake_run), \
+        with patch.object(drawing_vision.subprocess, "run", side_effect=render_landscape_crops), \
              patch("builtins.print"), \
              patch.object(drawing_vision.sys, "stdin", replies2):
             result2 = pipe2(Path("sheet2.pdf"), ["title"])

@@ -3,13 +3,17 @@ name: Windows install
 on:
   workflow_dispatch:
   push:
-    paths:
+    paths: &windows-paths
       - .github/workflows/windows.yml
       - panel/**
       - processors/**
-      - scripts/install-windows.ps1
+      - scripts/**
+      - 02_equipment_lists/templates/**
+      - pytest.ini
       - requirements*.txt
       - tests/**
+  pull_request:
+    paths: *windows-paths
 
 permissions:
   contents: read
@@ -41,3 +45,11 @@ jobs:
           node tests/wechat-smoke.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node tests/wechat-edit-smoke.mjs
+      - name: Run Python tests
+        env:
+          PYTHONUTF8: '1'
+        run: |
+          .\.venv\Scripts\python.exe -m pip install -r requirements-dev.txt
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $env:PATH = "$env:ProgramFiles\7-Zip;$env:PATH"
+          .\.venv\Scripts\python.exe -m pytest -q -rs tests

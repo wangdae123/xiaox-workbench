@@ -1,4 +1,4 @@
-"""Exercise the Mac lookup protocol without sending test data over a network."""
+"""Exercise the lookup protocol without sending test data over a network."""
 import base64
 import io
 import json
@@ -7,9 +7,6 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
-
-if sys.platform == "win32":
-    raise unittest.SkipTest("图纸查找仅在 Mac 版提供")
 
 from PIL import Image, ImageDraw
 from drawing_vision import VisionPipe

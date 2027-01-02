@@ -8,9 +8,6 @@ import zipfile
 from pathlib import Path
 from unittest.mock import patch
 
-if sys.platform == "win32":
-    raise unittest.SkipTest("图纸查找仅在 Mac 版提供")
-
 import pypdfium2 as pdfium
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import DecodedStreamObject, NameObject, RectangleObject
@@ -22,7 +19,7 @@ from lookup_rules import (FIRE_LIFT, GAS, GENERATOR, PUMP, VALVE, WINDOW, combin
                           lookup_terms, plan_groups, sheet_terms, window_schedule)
 from room_geometry import Linework, room_layout
 from lookup_report import mark_pdf, write_bundle
-from workbench import run
+from workbench import run, write_state
 
 
 def line(text, x=.22, y=.64, width=.1, height=.02):
@@ -488,12 +485,17 @@ class DrawingLookupTest(unittest.TestCase):
     def test_marked_pdfs_from_multiple_zips_preserve_unmarked_pages(self):
         with tempfile.TemporaryDirectory() as directory:
             job = Path(directory).resolve()
-            config, _ = self.make_fixture(job)
+            config, state = self.make_fixture(job)
             pages = [[{"ocr": [line("消防泵房")]}, {"ocr": []}],
                      [{"ocr": [line("气体灭火后开启"), line("详见消防泵房")]}, {"text": [line("排烟机房")], "ocr": []}]]
             with patch.object(lookup, "read_pages", side_effect=pages):
-                run(job, "process", config)
-            result = json.loads((job / "job.json").read_text())
+                if sys.platform == "darwin":
+                    run(job, "process", config)
+                else:
+                    # Only the workbench entry point is Mac-specific.
+                    result = lookup.lookup(job, state, config, lambda _: None)
+                    write_state(job, {**state, **result})
+            result = json.loads((job / "job.json").read_text(encoding="utf-8"))
             self.assertEqual(result["status"], "partial", result)
             self.assertEqual(result["counts"], {"sheets": 4, "pages": 4, "hits": 2, "plans": 2, "estimated": 2, "unchecked": 3})
             self.assertEqual(result["matches"][-1]["page"], 2)

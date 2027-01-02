@@ -54,7 +54,7 @@
 
 ## 审核和合并的区别
 
-PR 是请求把一条分支合入另一条。审核时看具体差异、适用场景、失败后果和测试证据。审核通过后还要执行合并。**在 GitHub 上将 PR 合入 main 的那一刻，代码就进入了更新渠道。** 版本号、变更记录和发布前检查要放在这一步之前。小X 当前 Windows 安装流程由推送或手动触发，看到 PR 并不意味着测试已经运行。
+PR 是请求把一条分支合入另一条。审核时看具体差异、适用场景、失败后果和测试证据。审核通过后还要执行合并。**在 GitHub 上将 PR 合入 main 的那一刻，代码就进入了更新渠道。** 版本号、变更记录和发布前检查要放在这一步之前。推送和 PR 共用 [Windows 工作流](../.github/workflows/windows.yml)的路径过滤。工作流自身、面板、处理器、脚本、设备清单模板、依赖、pytest 配置或测试有改动时，会自动验证 Windows 安装并运行 Node、冒烟和 Python 测试。仅改文档时可手动触发。
 
 - **快进合并**适合主分支没有额外改动时。主分支直接前进，版本历史简单。不能快进时先查清分叉原因。
 - **合并提交**保留两边的开发历史，适合要追踪完整功能分支的情况。
@@ -87,11 +87,19 @@ PR 是请求把一条分支合入另一条。审核时看具体差异、适用�
 
 2. 在开发目录完成代码、测试、版本号和变更记录。逐个核对暂存文件，不提交运行配置、客户原件、带业务数据的模板和临时输出。检查导出结果、历史批次、更新冲突保护和平台差异。
 
-3. 本机 Mac 已装好项目依赖和 pytest 时，可运行以下检查。Windows 安装和基本功能另看 GitHub Actions。候选版本提交后、打标签前运行版本检查。
+3. 在 Mac 开发目录先运行一次 `bash scripts/install-macos.sh`，生成该目录的虚拟环境、图签读取器和 XLS 导出依赖。再按下列命令安装仅供开发使用的测试依赖并运行测试。`pytest.ini` 已将 `processors` 加入导入路径。Windows CI 在安装和冒烟检查后，使用同一虚拟环境安装 `requirements-dev.txt`，运行 `python -m pytest -q -rs tests` 并列出跳过原因。
 
    ```sh
-   PYTHONPATH=processors .venv/bin/python -m pytest -q tests
-   node --test tests/test_panel.mjs tests/test_update.mjs
+   .venv/bin/python -m pip install -r requirements-dev.txt
+   .venv/bin/python -m pytest -q tests
+   node --test tests/test_diagnostics.mjs tests/test_panel.mjs tests/test_update.mjs tests/test_wechat.mjs
+   node tests/wechat-smoke.mjs
+   node tests/wechat-edit-smoke.mjs
+   ```
+
+   候选版本提交后、打标签前，再核对差异并运行版本检查。
+
+   ```sh
    git diff --check origin/main...HEAD
    node scripts/check-release.mjs
    ```
