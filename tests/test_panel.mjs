@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { execFileSync } from 'node:child_process';
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -422,6 +423,68 @@ test('updater uses its own command and handles earlier DSH backends', async () =
     }
     const expected = version === 'current' ? ['/firecheck-update'] : ['/firecheck-update', '/firecheck'];
     assert.deepEqual(commands, [...expected, ...expected]);
+  }
+});
+
+test('backend names 小X in the workspace mismatch error', async t => {
+  // apply() writes runtime.json and initializes diagnostics and WeChat.
+  const root = await mkdtemp(join(tmpdir(), 'xiaox-workspace-'));
+  t.after(() => rm(root, { recursive: true, force: true, maxRetries: 3 }));
+  await cp(new URL('../panel/', import.meta.url), join(root, 'panel'), {
+    recursive: true, filter: path => !path.endsWith('runtime.json'),
+  });
+  const script = `
+    import { apply } from './panel/index.js';
+    const commands = new Map();
+    let close;
+    apply({
+      effect(fn) { close = fn(); },
+      commands: { register({ name, handler }) { commands.set(name, handler); return () => commands.delete(name); } },
+    });
+    const response = await commands.get('firecheck')({
+      agent: { session: { header: { cwd: './panel' } } }, rawInput: '{"action":"list"}',
+    });
+    close();
+    console.log(JSON.stringify(response));
+  `;
+  const result = execFileSync(process.execPath, ['--input-type=module', '-e', script], {
+    cwd: root, env: { ...process.env, HOME: root, USERPROFILE: root }, encoding: 'utf8',
+  });
+  assert.deepEqual(JSON.parse(result), { kind: 'error', text: '小X 操作需要从当前小X 工作区发起。' });
+});
+
+test('client probes and retries the moved workspace on both old and new backend messages', async () => {
+  for (const [message, initial, moved] of [
+    ['小X 操作需要从 firecheck 工作区发起。', 'xiaox-workbench', 'firecheck'],
+    ['小X 操作需要从当前小X 工作区发起。', 'firecheck', 'xiaox-workbench'],
+  ]) {
+    const calls = [];
+    const target = 'D:/项目/' + moved;
+    const { invoke, store } = await loadClientAndInvoke({
+      scriptUrl: `file:///D:/项目/${initial}/panel/client.js`,
+      remote: {
+        workspace: { async create({ path }) {
+          return { ok: true, value: { workspace: { workspaceId: path, sessionIds: [] } } };
+        } },
+        session: { async create({ workspaceId }) {
+          return { ok: true, value: { sessionId: workspaceId === target ? 'new' : 'old' } };
+        } },
+        commands: { async execute(id, cmd) {
+          calls.push([id, cmd]);
+          const result = id === 'new' ? { kind: 'success', text: '[]' }
+            : cmd.includes('"action":"workspace"') ? { kind: 'success', text: JSON.stringify({ workspace: target }) }
+            : { kind: 'error', text: message };
+          return { ok: true, value: { result } };
+        } },
+      },
+    });
+    assert.deepEqual(await invoke({ action: 'list' }), []);
+    assert.deepEqual(calls, [
+      ['old', '/firecheck {"action":"list"}'],
+      ['old', '/firecheck {"action":"workspace"}'],
+      ['new', '/firecheck {"action":"list"}'],
+    ]);
+    assert.equal(store.get('firecheck-workspace-path'), target);
   }
 });
 

@@ -47,7 +47,7 @@ async function handleCommand(ctx, { agent, rawInput }, wechat, updateOnly = fals
     }
     const cwd = agent.session.header.cwd;
     if (!cwd || await realpath(cwd) !== await realpath(workspace)) {
-      throw Error('小X 操作需要从 firecheck 工作区发起。');
+      throw Error('小X 操作需要从当前小X 工作区发起。');
     }
     for (const item of Array.isArray(args.clientEvents) ? args.clientEvents.slice(-50) : []) {
       if (['navigation', 'client-error', 'click'].includes(item?.event) && Number.isSafeInteger(item.time)) {

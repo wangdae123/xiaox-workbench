@@ -705,7 +705,7 @@ window.__ModuleLoader__.load({
         let sessionId = await getSession();
         let execution = await execute(sessionId, params, updating);
         if (!execution) throw Error('小X命令尚未加载。');
-        if (execution.result.kind === 'error' && execution.result.text.includes('firecheck 工作区')) {
+        if (execution.result.kind === 'error' && /(?:firecheck|小X)\s*工作区/u.test(execution.result.text)) {
           const discovered = await discoverBackendWorkspace(sessionId).catch(() => null);
           if (discovered && discovered !== workspace) {
             workspace = discovered;
