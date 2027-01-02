@@ -200,7 +200,7 @@ class RoomLayout:
 
 def room_layout(path, number):
     try:
-        with pdfium.PdfDocument(path) as document:
+        with open(path, "rb") as source, pdfium.PdfDocument(source) as document:
             return RoomLayout(document[number - 1])
     except (pdfium.PdfiumError, IndexError, ValueError, cv2.error):
         return None

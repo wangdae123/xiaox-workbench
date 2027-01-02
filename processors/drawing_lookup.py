@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import csv
+import filecmp
 import json
 import re
 import shutil
@@ -282,5 +283,11 @@ def preview_match(job: Path, index: int, archive: Path) -> Path:
         staged = Path(temporary) / "page.pdf"
         with source.open(items[0]) as original, staged.open("wb") as target:
             shutil.copyfileobj(original, target)
-        staged.replace(output)
+        try:
+            staged.replace(output)
+        except PermissionError:
+            # A Windows PDF viewer can keep the previous preview open without
+            # allowing replacement. Reuse it only if the contents still match.
+            if output.is_symlink() or not output.is_file() or not filecmp.cmp(staged, output, shallow=False):
+                raise
     return output

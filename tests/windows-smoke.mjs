@@ -85,6 +85,14 @@ try {
   assert.equal(fastResult.fastStats.fallback, 0);
   assert.equal(fastResult.reviewRows[0].整理图名, '首层消防平面图');
 
+  // Use the installer venv, including RapidOCR's cv2 build. These offline
+  // suites exercise PDFium tiles, room geometry and printable PDF overlays.
+  const lookup = await exec(python, ['-B', '-X', 'utf8', '-m', 'unittest',
+    'tests.test_lookup_vision', 'tests.test_drawing_lookup'], {
+    cwd: workspace, env: { ...process.env, PYTHONPATH: join(workspace, 'processors') },
+  });
+  console.log(lookup.stderr.trim());
+
   const csv = join(temp, '设备.csv');
   await writeFile(csv, '设备名称,规格型号,数量,消防系统\n室内消火栓,SN65,2,消火栓系统\n');
   const equipment = await createJob({ kind: 'equipment', project: '安装验收', files: [csv] }, { allowExternal: true });

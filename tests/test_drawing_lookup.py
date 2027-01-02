@@ -1,7 +1,6 @@
 import csv
 import io
 import json
-import sys
 import tempfile
 import unittest
 import zipfile
@@ -19,7 +18,7 @@ from lookup_rules import (FIRE_LIFT, GAS, GENERATOR, PUMP, VALVE, WINDOW, combin
                           lookup_terms, plan_groups, sheet_terms, window_schedule)
 from room_geometry import Linework, room_layout
 from lookup_report import mark_pdf, write_bundle
-from workbench import run, write_state
+from workbench import run
 
 
 def line(text, x=.22, y=.64, width=.1, height=.02):
@@ -361,7 +360,7 @@ class DrawingLookupTest(unittest.TestCase):
             writer = csv.writer(handle)
             writer.writerow(fields)
             for i, member in enumerate(["建筑/首层.pdf", "建筑/二层.pdf", "建筑/三层.dwg", "建筑/缺失.pdf"]):
-                writer.writerow(["已整理", member, "1号楼", member[:2], member[3:5] + "平面图", f"J-{i+1}", ""])
+                writer.writerow(["已整理", member.replace("/", "\\"), "1号楼", member[:2], member[3:5] + "平面图", f"J-{i+1}", ""])
             writer.writerow(["已剔除", "建筑/目录.pdf", "", "", "目录", "", ""])
         first = Image.new("RGB", (800, 500), "white")
         ImageDraw.Draw(first).rectangle((176, 170, 255, 180), fill="black")
@@ -373,7 +372,7 @@ class DrawingLookupTest(unittest.TestCase):
             with zipfile.ZipFile(folder / name, "w") as archive:
                 archive.writestr(member, stream.getvalue())
         state = {"kind": "lookup", "status": "running", "project": "测试", "scope": [], "terms": list(lookup.PATTERNS)}
-        (folder / "job.json").write_text(json.dumps(state))
+        (folder / "job.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
         return {"manifest": str(folder / "清单.csv"), "archives": archives}, state
 
     def test_north_requires_consistent_directions(self):
@@ -485,16 +484,11 @@ class DrawingLookupTest(unittest.TestCase):
     def test_marked_pdfs_from_multiple_zips_preserve_unmarked_pages(self):
         with tempfile.TemporaryDirectory() as directory:
             job = Path(directory).resolve()
-            config, state = self.make_fixture(job)
+            config, _ = self.make_fixture(job)
             pages = [[{"ocr": [line("消防泵房")]}, {"ocr": []}],
                      [{"ocr": [line("气体灭火后开启"), line("详见消防泵房")]}, {"text": [line("排烟机房")], "ocr": []}]]
             with patch.object(lookup, "read_pages", side_effect=pages):
-                if sys.platform == "darwin":
-                    run(job, "process", config)
-                else:
-                    # Only the workbench entry point is Mac-specific.
-                    result = lookup.lookup(job, state, config, lambda _: None)
-                    write_state(job, {**state, **result})
+                run(job, "process", config)
             result = json.loads((job / "job.json").read_text(encoding="utf-8"))
             self.assertEqual(result["status"], "partial", result)
             self.assertEqual(result["counts"], {"sheets": 4, "pages": 4, "hits": 2, "plans": 2, "estimated": 2, "unchecked": 3})
@@ -515,6 +509,11 @@ class DrawingLookupTest(unittest.TestCase):
                 self.assertIn((234, 23, 28), self.render(marked, index).get_flattened_data())
             preview = lookup.preview_match(job, 0, job / "分包一.zip")
             self.assertTrue(preview.read_bytes().startswith(b"%PDF"))
+            with patch.object(Path, "replace", side_effect=PermissionError("locked")):
+                self.assertEqual(lookup.preview_match(job, 0, job / "分包一.zip"), preview)
+                preview.write_bytes(b"unrelated PDF")
+                with self.assertRaises(PermissionError):
+                    lookup.preview_match(job, 0, job / "分包一.zip")
             with self.assertRaises(ValueError):
                 lookup.preview_match(job, -1, job / "分包一.zip")
 

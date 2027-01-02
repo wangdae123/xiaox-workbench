@@ -8,7 +8,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Assistant } from '../panel/wechat/actions.js';
 import { authorize, render } from '../panel/wechat/files.js';
-import { getJob, runtime, workspace } from '../panel/jobs.js';
+import { createLookup, getJob, runtime, workbenchOverview, workspace } from '../panel/jobs.js';
 
 const root = await realpath(await mkdtemp(join(tmpdir(), 'xiaox-wx-test-')));
 const log = [];
@@ -48,8 +48,8 @@ try {
   await promisify(execFile)(runtime, ['-c', [
     'import sys',
     'from PIL import Image, ImageDraw',
-    'im=Image.new("RGB",(900,600),"white")',
-    'ImageDraw.Draw(im).rectangle((250,300,800,500),outline="black",width=4)',
+    'im=Image.new("RGB",(480,360),"white")',
+    'ImageDraw.Draw(im).rectangle((60,40,200,130),outline="black",width=4)',
     'im.save(sys.argv[1], "PDF")',
   ].join('\n'), pdf]);
   await send('查找 首层');
@@ -68,11 +68,37 @@ try {
   await send('导出 2');
   await wait('completed');
   assert.equal(outputs.at(-1).bytes.toString('hex', 0, 8), 'd0cf11e0a1b11ae1');
-  console.log('Local QR, PDF crop, drawing ZIP/CSV, preview and XLS passed.');
+
+  // Keep the real batch, PDF renderer, geometry, ZIP and WeChat preview.
+  // Only the model reply is synthetic. The room sits near the top left.
+  agent.backend = { ...agent.backend, createLookup: args => createLookup(args, async request => {
+    assert.deepEqual(request.targets, ['发电机房']);
+    assert.ok(request.images[0].startsWith('iVBORw0KGgo'));
+    return { complete: true, lines: [{ text: '柴油发电机房', box: [210, 210, 330, 260] }] };
+  }) };
+  await send('查图 1 发电机房');
+  await wait('completed');
+  const id = state.tasks.at(-1).id;
+  const overview = await workbenchOverview({ lookup: id });
+  assert.ok(overview.drawingBatches.some(batch => batch.id === state.tasks[0].id));
+  const lookup = overview.current.lookup;
+  assert.equal(lookup.id, id);
+  assert.equal(lookup.counts.hits, 1);
+  assert.equal(lookup.counts.estimated, 0);
+  assert.match(lookup.artifacts[0], /^04_drawing_lookup\/output\/.*\.zip$/u);
+  assert.match(outputs.at(-2).name, /标框图纸\.zip$/u);
+  assert.equal(outputs.at(-2).bytes.toString('ascii', 0, 2), 'PK');
+  const detail = outputs.at(-1);
+  assert.equal(detail.name, '图纸局部.png', log.join('\n'));
+  assert.equal(detail.bytes.toString('hex', 0, 8), '89504e470d0a1a0a');
+  await send('局部 3 1');
+  assert.notEqual(outputs.at(-1), detail);
+  assert.deepEqual(outputs.at(-1).bytes, detail.bytes);
+  console.log('Local QR, PDF crop, drawing ZIP/CSV, lookup, marked ZIP, detail, preview and XLS passed.');
 } finally {
+  const groups = { equipment: '02_equipment_lists', drawings: '03_drawings', lookup: '04_drawing_lookup' };
   for (const task of state.tasks) {
-    const group = task.kind === 'equipment' ? '02_equipment_lists' : '03_drawings';
-    await rm(join(workspace, group, 'batches', task.id), { recursive: true, force: true });
+    await rm(join(workspace, groups[task.kind], 'batches', task.id), { recursive: true, force: true });
   }
   await rm(root, { recursive: true, force: true });
 }

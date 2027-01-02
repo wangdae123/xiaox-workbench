@@ -1,4 +1,4 @@
-"""Model-only OCR for Mac lookup. Local operations render tiles and map coordinates."""
+"""Model-only OCR for drawing lookup. Local operations render tiles and map coordinates."""
 from __future__ import annotations
 
 import base64
@@ -138,7 +138,7 @@ def read_pages(path, vision, targets, schedule, codes, progress):
     query = {"targets": list(dict.fromkeys([*targets, *([WINDOW] if schedule else [])])),
              "schedule": schedule, "codes": sorted(codes) if WINDOW in targets else []}
     pages = []
-    with pdfium.PdfDocument(path) as document:
+    with open(path, "rb") as source, pdfium.PdfDocument(source) as document:
         for i, page in enumerate(document, 1):
             try:
                 result = _read_page(page, vision, query, lambda info: progress({"page": i, **info}))

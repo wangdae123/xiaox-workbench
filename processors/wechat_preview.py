@@ -28,7 +28,7 @@ def listing_image(listing):
     fonts = Path(os.environ.get("SystemRoot", "C:/Windows")) / "Fonts"
     face = next(p for p in (Path("/System/Library/Fonts/Hiragino Sans GB.ttc"),
                             Path("/System/Library/Fonts/STHeiti Light.ttc"),
-                            fonts / "msyh.ttc", fonts / "simsun.ttc") if p.is_file())
+                            fonts / "msyh.ttc", fonts / "simhei.ttf", fonts / "simsun.ttc") if p.is_file())
     heading, body, small = (ImageFont.truetype(str(face), size) for size in (44, 32, 25))
     image = Image.new("RGB", (1240, 264 + 128 * len(rows)), "white")
     canvas = ImageDraw.Draw(image)
@@ -78,7 +78,11 @@ def preview(data, options):
             scale = min(4, 4800 / max(w, h))
             if not math.isfinite(scale) or min(w, h) <= 0:
                 raise ValueError("尺寸无效")
-            image = page.render(scale=scale).to_pil().convert("RGB")
+            bitmap = page.render(scale=scale)
+            try:
+                image = bitmap.to_pil().convert("RGB")
+            finally:
+                bitmap.close()
     else:
         with Image.open(data, formats=["PNG", "JPEG", "WEBP"]) as source:
             if source.width * source.height > 30_000_000:
@@ -86,7 +90,8 @@ def preview(data, options):
             image = ImageOps.exif_transpose(source).convert("RGB")
     w, h = image.size
     if outline:
-        points = [(round(x * w), round(y * h)) for x, y in outline]
+        # Lookup outlines use the visible PDF's lower-left origin, PIL uses top-left.
+        points = [(round(x * (w - 1)), round((1 - y) * (h - 1))) for x, y in outline]
         ImageDraw.Draw(image).line(points + [points[0]], fill="#e42021", width=max(3, w // 900))
         xs, ys = zip(*points)
         padding = max(180, max(max(xs) - min(xs), max(ys) - min(ys)) // 2)

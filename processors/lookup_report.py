@@ -6,6 +6,7 @@ import shutil
 import tempfile
 import zipfile
 from collections import defaultdict
+from contextlib import ExitStack
 from pathlib import Path
 
 from pypdf import PdfReader, PdfWriter
@@ -86,11 +87,14 @@ def _save_copy(reader, writer, target):
 
 def mark_pdf(source: Path, target: Path, pages: dict) -> None:
     """Keep original streams, text, fonts and untouched pages in the PDF."""
-    reader = PdfReader(source)
-    if reader.is_encrypted:
-        raise ValueError("加密 PDF 不支持增量写入")
-    writer = PdfWriter(reader, incremental=True)
-    try:
+    with ExitStack() as stack:
+        stream_file = stack.enter_context(source.open("rb"))
+        reader = stack.enter_context(PdfReader(stream_file))
+        if reader.is_encrypted:
+            raise ValueError("加密 PDF 不支持增量写入")
+        writer = PdfWriter(reader, incremental=True)
+        stack.callback(writer.close)
+
         def stream(data):
             obj = DecodedStreamObject()
             obj.set_data(data)
@@ -114,8 +118,6 @@ def mark_pdf(source: Path, target: Path, pages: dict) -> None:
             streams.append(stream(commands))
             page[key] = streams
         _save_copy(reader, writer, target)
-    finally:
-        writer.close()
 
 
 def _member_name(member, used):

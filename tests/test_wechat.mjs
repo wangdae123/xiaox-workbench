@@ -53,6 +53,8 @@ test('numbered menu shows short local help without acting on file or task number
   assert.equal(texts.at(-1), menu);
   await send('菜单 1');
   assert.match(texts.at(-1), /整理图纸 1/);
+  assert.match(texts.at(-1), /查图 3/);
+  assert.match(texts.at(-1), /局部 4 1/);
   await send('任务');
   assert.match(texts.at(-1), /还没有微信任务/);
   assert.equal(command('1'), null);
@@ -355,11 +357,12 @@ test('long jobs post one halfway update and suppress repeat delivery after compl
   await assistant.tick();
   await assistant.tick();
   assert.equal(texts.length, 3);
-  if (process.platform === 'darwin') {
-    await send('查图 1 发电机房');
-    assert.equal(state.tasks[1].id, 'lookup1');
-    assert.deepEqual(state.tasks[1].roots, state.tasks[0].roots);
-  }
+  roots[0].model = false;
+  await assert.rejects(send('查图 1 发电机房'), /识别授权/);
+  roots[0].model = true;
+  await send('查图 1 发电机房');
+  assert.equal(state.tasks[1].id, 'lookup1');
+  assert.deepEqual(state.tasks[1].roots, state.tasks[0].roots);
 });
 
 test('an upload failure retains results and allows an explicit resend', async t => {

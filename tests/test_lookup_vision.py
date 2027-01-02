@@ -1,4 +1,4 @@
-"""Exercise the lookup protocol without sending test data over a network."""
+"""Exercise the drawing lookup protocol without sending test data over a network."""
 import base64
 import io
 import json

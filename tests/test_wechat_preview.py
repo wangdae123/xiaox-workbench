@@ -8,10 +8,13 @@ from wechat_preview import preview
 
 def test_pdf_crop_and_lookup_outline():
     pdf = io.BytesIO()
-    Image.new("RGB", (650, 500), "white").save(pdf, format="PDF", resolution=72)
+    sheet = Image.new("RGB", (650, 500), "white")
+    sheet.paste("black", (300, 85, 340, 115))
+    sheet.save(pdf, format="PDF", resolution=72)
     full = preview(pdf.getvalue(), {"page": 1})
-    detail = preview(pdf.getvalue(), {"page": 1, "outline": [[.4, .4], [.55, .4], [.55, .5], [.4, .5]]})
+    detail = preview(pdf.getvalue(), {"page": 1, "outline": [[.4, .75], [.6, .75], [.6, .85], [.4, .85]]})
     assert detail.width < full.width
+    assert max(detail.getpixel((detail.width // 2, detail.height // 2))) < 20
     assert any(r > 200 and g < 60 and b < 60 for r, g, b in detail.get_flattened_data())
     with pytest.raises(ValueError):
         preview(pdf.getvalue(), {"page": 2})

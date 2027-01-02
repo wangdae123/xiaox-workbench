@@ -83,6 +83,18 @@ test('updater checks and fast-forwards, preserving unrelated local changes and h
   assert.throws(() => updater.assertReady(), /完全退出 DSH/u);
 });
 
+test('updater runs the installer on a platform requirements change alone', async t => {
+  const { origin, checkout, source, commit } = await fixture(t);
+  await writeFile(join(checkout, 'allow-install'), '');
+  await writeFile(join(origin, windows ? 'requirements-windows.txt' : 'requirements-macos.txt'), 'pypdf==6.21.4');
+  commit('drawing lookup dependencies');
+  const updater = createUpdater(checkout, { source });
+  updater.start();
+  const status = await finish(updater);
+  assert.equal(status.phase, 'restart', status.message);
+  assert.equal((await readFile(join(checkout, 'installed.txt'), 'utf8')).trim(), 'ready');
+});
+
 test('updater leaves conflicting files in place and retries a failed installer after reload', async t => {
   const { origin, checkout, source, initial, commit } = await fixture(t);
   const updater = createUpdater(checkout, { source });

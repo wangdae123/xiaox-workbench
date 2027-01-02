@@ -342,7 +342,6 @@ export class Assistant {
     }
     if (intent.action === 'lookup') {
       this.checkModel(roots);
-      requireThat(process.platform === 'darwin', '图纸查找目前仅支持 Mac。');
       requireThat(job.kind === 'drawings' && ['completed', 'partial'].includes(job.status), '请选择已完成的图纸整理任务。');
       requireThat(typeof intent.terms === 'string' && intent.terms.trim(), '请提供部位名称。');
       const lookup = await this.backend.createLookup({ sourceId: task.id, terms: intent.terms,

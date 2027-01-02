@@ -228,7 +228,7 @@ def run(job: Path, operation: str, config: dict, *, read_vision=None) -> int:
             result = equipment_preview(job)
         elif operation == "process" and state["kind"] == "drawings":
             result = drawing_outputs(job, state, read_vision=read_vision)
-        elif operation == "process" and state["kind"] == "lookup" and sys.platform == "darwin":
+        elif operation == "process" and state["kind"] == "lookup":
             from drawing_lookup import lookup
 
             result = lookup(job, state, config, lambda progress: write_state(job, {**state, "progress": progress}),
@@ -260,7 +260,7 @@ if __name__ == "__main__":
         options = json.load(sys.stdin)
     if sys.argv[2] == "source":
         try:
-            if "archive" in options and sys.platform == "darwin":
+            if "archive" in options:
                 from drawing_lookup import preview_match
 
                 pdf = preview_match(batch, options["index"], Path(options["archive"]))

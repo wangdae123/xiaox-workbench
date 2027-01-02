@@ -10,10 +10,9 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 
 export const workspace = resolve(fileURLToPath(new URL('../', import.meta.url)));
-const lookupEnabled = process.platform === 'darwin';
 const groups = {
   drawings: { name: '03_drawings', extensions: new Set(['.zip', '.rar', '.7z', '.pdf']) },
-  ...(lookupEnabled ? { lookup: { name: '04_drawing_lookup' } } : {}),
+  lookup: { name: '04_drawing_lookup' },
   equipment: { name: '02_equipment_lists', extensions: new Set(['.xls', '.xlsx', '.csv', '.doc', '.docx']) },
 };
 const ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u;
@@ -231,7 +230,6 @@ function readingDrawings(dir) {
 }
 
 export async function createLookup({ sourceId, terms, scope = '' }, readVision) {
-  if (!lookupEnabled) throw Error('图纸查找仅适用于 Mac 版。');
   const sourceDir = batchDir('drawings', sourceId);
   const targets = lookupWords(terms);
   const filters = lookupWords(scope);
@@ -357,9 +355,7 @@ export async function workbenchOverview(tracked = {}) {
   }));
   return {
     history: jobs.slice(0, 40),
-    ...(lookupEnabled ? {
-      drawingBatches: jobs.filter(job => job.kind === 'drawings' && ['completed', 'partial'].includes(job.status)),
-    } : {}),
+    drawingBatches: jobs.filter(job => job.kind === 'drawings' && ['completed', 'partial'].includes(job.status)),
     current: Object.fromEntries(entries),
     running: jobs.some(job => activeStatuses.has(job.status)),
   };
@@ -623,8 +619,8 @@ export async function sourcePath(id, index, kind = 'drawings') {
   const output = await new Promise((done, reject) => {
     let stdout = '';
     let stderr = '';
-    proc.stdout.on('data', data => { stdout += String(data); });
-    proc.stderr.on('data', data => { stderr = (stderr + String(data)).slice(-3500); });
+    proc.stdout.setEncoding('utf8').on('data', data => { stdout += data; });
+    proc.stderr.setEncoding('utf8').on('data', data => { stderr = (stderr + data).slice(-3500); });
     proc.once('error', reject);
     proc.stdin.on('error', reject);
     proc.once('close', code => code === 0 ? done(stdout) : reject(Error(stderr.trim() || '无法预览原图。')));

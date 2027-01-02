@@ -13,12 +13,7 @@ test('drawing lookup requires targets and a managed source batch rather than arb
   const sourceId = '00000000-0000-0000-0000-000000000000';
   await assert.rejects(createJob({ kind: 'lookup', project: '测试', files: ['example.pdf'] }), /业务类型/);
   const overview = await workbenchOverview();
-  if (process.platform !== 'darwin') {
-    assert.equal(overview.drawingBatches, undefined);
-    assert.equal(Object.hasOwn(overview.current, 'lookup'), false);
-    await assert.rejects(createLookup({ sourceId, terms: '消防电梯机房' }), /仅适用于 Mac/u);
-    return;
-  }
+  assert.ok(Object.hasOwn(overview.current, 'lookup'));
   assert.ok(Array.isArray(overview.drawingBatches));
   await assert.rejects(createLookup({ sourceId: '../other', terms: '防火窗' }), /找不到/);
   await assert.rejects(createLookup({ sourceId, terms: ' ，、' }), /请填写/);
@@ -309,7 +304,7 @@ async function loadClientAndInvoke({ scriptUrl, hasCurrentScript = true, fetchIm
   } };
 }
 
-test('only the Mac overview enables lookup and preselects the fire elevator room', async () => {
+test('a compatible overview enables lookup and preselects the fire elevator room', async () => {
   const { renderWorkbench } = await loadClientAndInvoke({ scriptUrl: 'file:///tmp/work/panel/client.js', remote: {} });
   function find(node, pred) {
     if (node && pred(node)) return node;
@@ -333,7 +328,7 @@ test('only the Mac overview enables lookup and preselects the fire elevator room
   await refresh();
   assert.equal(button('图纸查找'), undefined);
   assert.equal(homeLookup(), undefined);
-  overview.drawingBatches = [];
+  overview.drawingBatches = (await workbenchOverview()).drawingBatches;
   await refresh();
   assert.ok(find(homeLookup(), node => node.type === 'p' && node.children.some(text => text.includes('在平面图上框出') && text.includes('打包下载 PDF 副本'))));
   button('图纸查找').props.onClick();
@@ -711,7 +706,7 @@ test('parallel page requests share authorization and report transient throttling
   assert.equal(replies.filter(reply => reply.throttled).length, 1);
 });
 
-test('微信助手 is reachable without enabling the Mac lookup feature', async () => {
+test('微信助手 is reachable before the first overview', async () => {
   const { renderWorkbench } = await loadClientAndInvoke({ scriptUrl: 'file:///tmp/work/panel/client.js', remote: {} });
   function *walk(node) {
     if (!node || typeof node !== 'object') return;

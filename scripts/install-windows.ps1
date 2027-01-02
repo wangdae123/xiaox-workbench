@@ -77,11 +77,11 @@ if (!(Test-Path -LiteralPath (Join-Path $env:SystemRoot 'System32\msvcp140.dll')
     Install-Package 'Microsoft.VCRedist.2015+.x64'
 }
 
-Write-Host '正在准备小X的 Python 环境和本地 OCR…'
+Write-Host '正在准备小X的 Python 环境、本地 OCR 和图纸查找…'
 Invoke-Checked $python @('-m', 'pip', '--disable-pip-version-check', 'install', '--only-binary=:all:',
     '-r', (Join-Path $repo 'requirements-windows.txt'))
 $env:PYTHONPATH = Join-Path $repo 'processors'
-Invoke-Checked $python @('-B', '-c', 'from windows_pdf_reader import ocr_engine; ocr_engine()')
+Invoke-Checked $python @('-B', '-c', 'import drawing_lookup, lookup_report, room_geometry; from windows_pdf_reader import ocr_engine; ocr_engine()')
 
 Write-Host '正在准备设备清单的离线 XLS 导出…'
 $mavenName = 'apache-maven-3.9.12'

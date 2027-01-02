@@ -101,7 +101,7 @@ def plan_geometry(path, number, data):
             angles.append("↑↗→↘↓↙←↖".index(match[1]) * 45)
     plan = Plan()
     try:
-        with pdfium.PdfDocument(path) as document:
+        with open(path, "rb") as source, pdfium.PdfDocument(source) as document:
             page = document[number - 1]
             plan.width, plan.height = page.get_size()
             angles.extend(_north_vectors(page))
